@@ -33,7 +33,7 @@ android {
         applicationId = "io.github.xororz.localdream"
         minSdk = 28
 //        minSdk = 31
-        targetSdk = 36
+        targetSdk = 37
         versionCode = 74
         versionName = "3.0.0-alpha.8"
 
