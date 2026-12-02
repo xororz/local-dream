@@ -19,6 +19,14 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
+    <!-- Snapdragon 8 Elite Gen 6 (SM8975, HTP v85) runs NPU jobs through a
+         scheduler that turns the backend away ("remote work start failed
+         with error: 3") unless the app declares this and targets SDK 37.
+         Not required, so installs on CPU-only and older phones are unchanged. -->
+    <uses-feature
+        android:name="android.hardware.npu"
+        android:required="false" />
+
     <application
         android:name=".LocalDreamApplication"
         android:allowBackup="true"
