@@ -39,6 +39,10 @@ apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml.patch" "${SDCPP_DIR}/ggml")
 # the 16-bit 2d descriptor fields. Kept separate so trees that already carry
 # ggml.patch pick it up without a reset. Only libggml-htp-v73.so changes.
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-v73-dma.patch" "${SDCPP_DIR}/ggml")
+# Pre-v79 (8 Gen 2/3) GroupNorm: keep f16 accumulators in qf32 like the f32
+# path, as accum_finish() expects. Fixes black/solid-colour DiT VAE output.
+# v79+ is bit-identical.
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-pre-v79-groupnorm.patch" "${SDCPP_DIR}/ggml")
 
 set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
