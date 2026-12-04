@@ -7,13 +7,17 @@
 #include "DitEngine.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <mutex>
 #include <string>
 #include <vector>
 
+#include "ggml-backend.h"
 #include "stable-diffusion.h"
 
 namespace {
@@ -138,6 +142,71 @@ void forward_preview(int step, int frame_count, sd_image_t *frames, bool, void *
   }
 }
 
+namespace {
+
+// Below v75 the HTP runs as one session, and how much that session can map
+// through FastRPC varies by device: most v73 parts take ~3 GiB, the Xperia 1 V
+// less. ggml-hexagon measures it on those archs; size --max-vram from that so
+// sd.cpp streams the DiT per segment instead of failing to map it whole.
+// v75+ (several sessions) keeps the old behaviour.
+constexpr size_t kMiB = 1024 * 1024;
+// Left for mappings the model manager does not count (fences, op batches).
+// 256 MiB is what worked by hand on the Xperia 1 V (vmem 1792 MiB, budget 1.5 GiB).
+constexpr size_t kHtpBudgetHeadroom = 256 * kMiB;
+// DiT activations at 1024x1024 (Qwen Image 2.1 measures ~975 MB). If the
+// weights plus this do not fit the budget, the weights must be evictable.
+constexpr size_t kDitComputeReserve = 1024 * kMiB;
+
+struct HtpAutoBudget {
+  std::string max_vram;   // sd.cpp --max-vram value, GiB
+  bool params_disk = false;
+};
+
+std::string diffusion_device_name(const char *backend) {
+  const std::string spec = backend ? backend : "";
+  const std::string key = "diffusion=";
+  size_t pos = spec.find(key);
+  if (pos == std::string::npos) return "HTP0";
+  pos += key.size();
+  const size_t end = spec.find(',', pos);
+  return spec.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+}
+
+bool htp_auto_budget(const dit_ctx_params *params, HtpAutoBudget *out) {
+  const std::string dev_name = diffusion_device_name(params->backend);
+  ggml_backend_dev_t dev = ggml_backend_dev_by_name(dev_name.c_str());
+  if (!dev) return false;
+  using get_vmem_fn = bool (*)(ggml_backend_dev_t, int *, size_t *);
+  auto get_vmem = reinterpret_cast<get_vmem_fn>(ggml_backend_reg_get_proc_address(
+      ggml_backend_dev_backend_reg(dev), "ggml_backend_hexagon_dev_get_vmem"));
+  int arch = 0;
+  size_t vmem = 0;
+  if (!get_vmem || !get_vmem(dev, &arch, &vmem)) return false;
+  if (arch >= 75 || vmem <= kHtpBudgetHeadroom) return false;
+
+  const size_t budget = vmem - kHtpBudgetHeadroom;
+  // Round down so the budget never exceeds what was measured.
+  const double gib = std::floor(budget / (1024.0 * kMiB) * 1000.0) / 1000.0;
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%.3f", gib);
+  out->max_vram = buf;
+
+  std::error_code ec;
+  const auto dit_bytes = std::filesystem::file_size(params->diffusion_model_path, ec);
+  out->params_disk = ec || dit_bytes + kDitComputeReserve > budget;
+
+  char msg[256];
+  std::snprintf(msg, sizeof(msg),
+                "%s v%d maps %zu MiB: max_vram %s GiB, DiT %llu MiB -> %s\n",
+                dev_name.c_str(), arch, vmem / kMiB, out->max_vram.c_str(),
+                ec ? 0ull : static_cast<unsigned long long>(dit_bytes / kMiB),
+                out->params_disk ? "params all=disk (streamed)" : "params kept");
+  forward_log(SD_LOG_INFO, msg, nullptr);
+  return true;
+}
+
+}  // namespace
+
 dit_ctx *engine_create(const dit_ctx_params *params) {
   g_create_error.clear();
   if (!params || !params->diffusion_model_path || !params->llm_path || !params->vae_path) {
@@ -162,6 +231,13 @@ dit_ctx *engine_create(const dit_ctx_params *params) {
   if (params->backend && params->backend[0]) sd_params.backend = params->backend;
   if (params->params_backend && params->params_backend[0])
     sd_params.params_backend = params->params_backend;
+  // Below v75, size --max-vram from the measured HTP window and make the DiT
+  // evictable when it cannot stay mapped next to its activations.
+  HtpAutoBudget auto_budget;
+  if (htp_auto_budget(params, &auto_budget)) {
+    sd_params.max_vram = auto_budget.max_vram.c_str();
+    if (auto_budget.params_disk) sd_params.params_backend = "all=disk";
+  }
 
   auto *ctx = new dit_ctx();
   ctx->kind = params->kind;
