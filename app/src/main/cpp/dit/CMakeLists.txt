@@ -35,6 +35,10 @@ function(apply_local_patch patch_file work_dir)
 endfunction()
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp.patch" "${SDCPP_DIR}")
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml.patch" "${SDCPP_DIR}/ggml")
+# v73 (8 Gen 2) DMA push: keep one ring entry per push when a transfer exceeds
+# the 16-bit 2d descriptor fields. Kept separate so trees that already carry
+# ggml.patch pick it up without a reset. Only libggml-htp-v73.so changes.
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-v73-dma.patch" "${SDCPP_DIR}/ggml")
 
 set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
