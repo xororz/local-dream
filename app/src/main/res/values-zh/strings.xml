@@ -36,6 +36,8 @@
     <string name="anima_lowram_hint">仅 Anima 生效：按需加载每个模型，用完即释放。小于 16GB 内存的设备建议开启。开启后将禁用生成过程预览。</string>
     <string name="anima_seq_dit">Anima DiT 轮流加载</string>
     <string name="anima_seq_dit_hint">仅在 Anima 低内存模式下生效：不再让 DiT 的两块同时驻留内存。如果你有 12GB 内存但 Anima 低内存模式仍无法运行，请开启此选项。每步速度会变慢。</string>
+    <string name="dit_lowram">DiT 低内存模式</string>
+    <string name="dit_lowram_hint">仅适用于 8 Gen 2 / 8 Gen 3 上的 DiT 模型：不再让 DiT 常驻，每个模型按需加载、用完即释放。如果在大尺寸或第二次生成时崩溃，请开启此选项。每次生成都会重新加载 DiT，因此会慢几秒。</string>
     <string name="captured_logs_title">已收集的日志</string>
     <string name="log_saved">已保存到 %1$s</string>
     <string name="log_save_failed">日志保存失败</string>

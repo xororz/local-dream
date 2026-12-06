@@ -1538,6 +1538,11 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                                         preferences.getBoolean("anima_seq_dit", false),
                                     )
                                 }
+                                var ditLowRam by remember {
+                                    mutableStateOf(
+                                        preferences.getBoolean("dit_lowram", false),
+                                    )
+                                }
 
                                 SwitchSettingRow(
                                     title = "img2img",
@@ -1793,6 +1798,22 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                                             },
                                         )
                                     }
+                                }
+                                // Only ConvRot devices (8 Gen 2 / 8 Gen 3) keep the DiT
+                                // resident; elsewhere every stage is already freed after use.
+                                if (DitEngine.usesConvRotWeights()) {
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                    )
+                                    SwitchSettingRow(
+                                        title = stringResource(R.string.dit_lowram),
+                                        description = stringResource(R.string.dit_lowram_hint),
+                                        checked = ditLowRam,
+                                        onCheckedChange = {
+                                            ditLowRam = it
+                                            preferences.edit { putBoolean("dit_lowram", it) }
+                                        },
+                                    )
                                 }
                                 HorizontalDivider(
                                     modifier = Modifier.padding(horizontal = 16.dp),

@@ -38,6 +38,8 @@
     <string name="anima_lowram_hint">For Anima only: load each model on demand and free it after use. Required on devices with less than 16GB RAM. Disables in-progress preview.</string>
     <string name="anima_seq_dit">Anima DiT sequential loading</string>
     <string name="anima_seq_dit_hint">Only with Anima low RAM mode: never keep both DiT halves in memory at the same time. Enable this if you have 12GB RAM but Anima low RAM mode still cannot run. Slower per step.</string>
+    <string name="dit_lowram">DiT low memory mode</string>
+    <string name="dit_lowram_hint">For DiT models on 8 Gen 2 / 8 Gen 3: load each model on demand and free it after use instead of keeping the DiT loaded. Turn on if generation crashes at large sizes or on the second run. Each generation reloads the DiT, so it takes a few seconds longer.</string>
     <string name="captured_logs_title">Captured logs</string>
     <string name="log_saved">Saved to %1$s</string>
     <string name="log_save_failed">Failed to save log</string>

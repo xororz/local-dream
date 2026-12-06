@@ -142,7 +142,9 @@ static void showHelp() {
          "  --no_img2img           Disable img2img/inpaint; modular backends\n"
          "                         also skip the VAE encoder\n"
          "  --use_v_pred           v-prediction model\n"
-         "  --lowram               (sdxl/anima) load/release models per stage\n"
+         "  --lowram               (sdxl/anima) load/release models per stage;\n"
+         "                         (DiT) with --dit_convrot, also stream the\n"
+         "                         DiT from disk instead of keeping it resident\n"
          "  --anima_seq_dit        (anima+lowram) never keep both DiT halves "
          "resident; for 12GB devices\n"
          "  --dit_convrot          Use dit-convrot.safetensors with TE on disk\n"
@@ -392,7 +394,11 @@ static std::unique_ptr<Pipeline> createPipeline(const ServerOptions &opts,
     return std::make_unique<PipelineDit>(
         text_encoder, opts.model_dir, engine_path, dit_path, llm_path,
         llm_vision_path, vae_path, kind, opts.dit_backend,
-        opts.dit_convrot ? "te=disk" : opts.dit_params_backend,
+        // ConvRot keeps the DiT resident between generations to skip its
+        // reload. --lowram trades that for all=disk: on devices whose HTP
+        // window cannot hold the DiT next to the TE or VAE (8 Gen 3 at
+        // 1024x1024, any second generation), only one stage stays mapped.
+        opts.dit_convrot && !opts.lowram ? "te=disk" : opts.dit_params_backend,
         opts.dit_threads, opts.dit_vae_tile_size, !opts.no_img2img);
   }
 

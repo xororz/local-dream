@@ -36,6 +36,8 @@
     <string name="anima_lowram_hint">Anima 전용: 각 모델을 필요할 때만 로드하고 사용 후 해제합니다. RAM이 16GB 미만인 기기에서 필요합니다. 생성 중 미리보기가 비활성화됩니다.</string>
     <string name="anima_seq_dit">Anima DiT 순차 로드</string>
     <string name="anima_seq_dit_hint">Anima 저메모리 모드에서만 적용: DiT의 두 부분을 동시에 메모리에 두지 않습니다. RAM이 12GB인데도 Anima 저메모리 모드가 실행되지 않으면 활성화하세요. 스텝마다 느려집니다.</string>
+    <string name="dit_lowram">DiT 저메모리 모드</string>
+    <string name="dit_lowram_hint">8 Gen 2 / 8 Gen 3의 DiT 모델에만 적용: DiT를 계속 올려 두지 않고, 각 모델을 필요할 때 불러온 뒤 사용 후 해제합니다. 큰 크기나 두 번째 생성에서 강제 종료되면 활성화하세요. 매번 DiT를 다시 불러오므로 생성이 몇 초 느려집니다.</string>
     <string name="captured_logs_title">수집된 로그</string>
     <string name="log_saved">%1$s에 저장했습니다</string>
     <string name="log_save_failed">로그 저장 실패</string>
