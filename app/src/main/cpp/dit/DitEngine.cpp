@@ -144,11 +144,12 @@ void forward_preview(int step, int frame_count, sd_image_t *frames, bool, void *
 
 namespace {
 
-// Below v75 the HTP runs as one session, and how much that session can map
-// through FastRPC varies by device: most v73 parts take ~3 GiB, the Xperia 1 V
-// less. ggml-hexagon measures it on those archs; size --max-vram from that so
-// sd.cpp streams the DiT per segment instead of failing to map it whole.
-// v75+ (several sessions) keeps the old behaviour.
+// With one HTP device the whole model runs in a single session, and how much
+// that session can map through FastRPC varies by device: most v73 parts take
+// ~3 GiB, the Xperia 1 V less, and an 8 Gen 3 (v75, ndev 1) about 3.1 GiB.
+// ggml-hexagon measures it when ndev == 1; size --max-vram from that so sd.cpp
+// streams the models per segment instead of failing to map them whole.
+// Two or more HTP devices (each with its own session) keep the old behaviour.
 constexpr size_t kMiB = 1024 * 1024;
 // Left for mappings the model manager does not count (fences, op batches).
 // 256 MiB is what worked by hand on the Xperia 1 V (vmem 1792 MiB, budget 1.5 GiB).
@@ -176,13 +177,15 @@ bool htp_auto_budget(const dit_ctx_params *params, HtpAutoBudget *out) {
   const std::string dev_name = diffusion_device_name(params->backend);
   ggml_backend_dev_t dev = ggml_backend_dev_by_name(dev_name.c_str());
   if (!dev) return false;
+  // ndev >= 2: every device has its own window, so the old fixed budget stands.
+  if (ggml_backend_reg_dev_count(ggml_backend_dev_backend_reg(dev)) >= 2) return false;
   using get_vmem_fn = bool (*)(ggml_backend_dev_t, int *, size_t *);
   auto get_vmem = reinterpret_cast<get_vmem_fn>(ggml_backend_reg_get_proc_address(
       ggml_backend_dev_backend_reg(dev), "ggml_backend_hexagon_dev_get_vmem"));
   int arch = 0;
   size_t vmem = 0;
   if (!get_vmem || !get_vmem(dev, &arch, &vmem)) return false;
-  if (arch >= 75 || vmem <= kHtpBudgetHeadroom) return false;
+  if (vmem <= kHtpBudgetHeadroom) return false;
 
   const size_t budget = vmem - kHtpBudgetHeadroom;
   // Round down so the budget never exceeds what was measured.
@@ -231,7 +234,7 @@ dit_ctx *engine_create(const dit_ctx_params *params) {
   if (params->backend && params->backend[0]) sd_params.backend = params->backend;
   if (params->params_backend && params->params_backend[0])
     sd_params.params_backend = params->params_backend;
-  // Below v75, size --max-vram from the measured HTP window and make the DiT
+  // With a single HTP device, size --max-vram from the measured HTP window and make the DiT
   // evictable when it cannot stay mapped next to its activations.
   HtpAutoBudget auto_budget;
   if (htp_auto_budget(params, &auto_budget)) {

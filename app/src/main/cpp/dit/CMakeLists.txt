@@ -47,9 +47,10 @@ apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-v73-dma.patch" "${SDCPP_DIR}
 # path, as accum_finish() expects. Fixes black/solid-colour DiT VAE output.
 # v79+ is bit-identical.
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-pre-v79-groupnorm.patch" "${SDCPP_DIR}/ggml")
-# Below v75: measure how much the single HTP session can map (256 MiB steps, up
-# to the old 3000 MiB) instead of assuming 3000 MiB, and expose it through
-# ggml_backend_hexagon_dev_get_vmem so DitEngine can size --max-vram from it.
+# Single HTP device (always below v75, ndev 1 on v75+): measure how much the
+# session can map (256 MiB steps, up to the old 3000 MiB, or the v75+ default)
+# instead of assuming it, and expose it through ggml_backend_hexagon_dev_get_vmem
+# so DitEngine can size --max-vram from it.
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-v73-vmem-measure.patch" "${SDCPP_DIR}/ggml")
 
 set(GGML_HEXAGON ON CACHE BOOL "" FORCE)

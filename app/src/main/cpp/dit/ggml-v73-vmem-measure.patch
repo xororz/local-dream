@@ -1,5 +1,5 @@
 diff --git a/src/ggml-hexagon/ggml-hexagon.cpp b/src/ggml-hexagon/ggml-hexagon.cpp
-index 7b8882a..0fe1a0a 100644
+index 7b8882a..44389cf 100644
 --- a/src/ggml-hexagon/ggml-hexagon.cpp
 +++ b/src/ggml-hexagon/ggml-hexagon.cpp
 @@ -87,6 +87,7 @@ static size_t opt_ndev    = 1;
@@ -109,18 +109,33 @@ index 7b8882a..0fe1a0a 100644
      if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
          return (void *) ggml_backend_hexagon_split_buffer_type;
      }
-@@ -7882,8 +7913,12 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+@@ -7882,8 +7913,14 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
  
      size_t MiB = 1024 * 1024;
  
 -    // Update vmem default
 -    opt_vmem = opt_arch >= 75 ? HTP_OP_MAX_VMEM_DEFAULT : 3000 * MiB;
-+    // Update vmem default. Below v75 there is a single session, and how much it
-+    // can map varies by device (3000 MiB was assumed for v73, but the Xperia 1 V
-+    // maps less than 3 GiB), so measure it up to the old fixed value instead.
-+    // GGML_HEXAGON_VMEM=<MiB> still pins it; GGML_HEXAGON_VMEM=0 measures on any arch.
++    // Update vmem default. With a single session (below v75, or v75+ running one
++    // device: see the ndev check below) how much it can map varies by device
++    // (3000 MiB was assumed for v73, but the Xperia 1 V maps less than 3 GiB, and
++    // an 8 Gen 3 window is ~3.1 GiB), so measure it up to the old fixed value
++    // instead. GGML_HEXAGON_VMEM=<MiB> still pins it; GGML_HEXAGON_VMEM=0 measures
++    // on any arch.
 +    opt_vmem_cap = opt_arch >= 75 ? HTP_OP_MAX_VMEM_DEFAULT : 3000 * MiB;
 +    opt_vmem     = opt_arch >= 75 ? HTP_OP_MAX_VMEM_DEFAULT : 0;
  
      auto RE_ICASE = std::regex_constants::icase;
+ 
+@@ -8097,6 +8134,12 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     }
+ #endif
+ 
++    // One device means one session sharing one FastRPC window, whatever the arch,
++    // so measure it. Several devices each get their own window and keep the default.
++    if (!str_vmem && opt_ndev == 1) {
++        opt_vmem = 0;
++    }
++
+     // Resolve domain info for all configured devices
+     ggml_hexagon_discover_devices();
  
