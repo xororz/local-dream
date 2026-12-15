@@ -1,5 +1,6 @@
 package io.github.xororz.localdream.service
 
+import io.github.xororz.localdream.data.Dimensity
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -281,8 +282,12 @@ class ModelDownloadService : Service() {
 
         for ((remote, local) in parts) {
             val dest = File(modelDir, local)
+            val anima = modelId == Dimensity.ID
+            if (anima) dest.parentFile?.mkdirs()
             val expected = sizes[remote] ?: -1L
-            if (dest.exists() && expected > 0 && dest.length() == expected) {
+            if (dest.exists() && expected > 0 && dest.length() == expected &&
+                (!anima || Dimensity.valid(this@ModelDownloadService, remote, dest))
+            ) {
                 completedBytes += expected
                 Log.i(TAG, "Package file already complete: $local")
                 continue
@@ -296,6 +301,10 @@ class ModelDownloadService : Service() {
                 packageOffset = completedBytes,
                 packageTotal = totalBytes,
             )
+            if (anima && !Dimensity.valid(this@ModelDownloadService, remote, part)) {
+                part.delete()
+                throw IOException("SHA-256 mismatch: $local")
+            }
             if (dest.exists()) dest.delete()
             if (!part.renameTo(dest)) throw IOException("Failed to install $local")
             completedBytes += if (expected > 0) expected else dest.length()
@@ -303,6 +312,9 @@ class ModelDownloadService : Service() {
 
         // Written last: it is what marks the package complete to the scanner,
         // so an interrupted download never looks like an installed model.
+        if (modelId == Dimensity.ID) {
+            modelDir.listFiles()?.filter { it.isFile && it.name.startsWith("mtk-") }?.forEach { it.delete() }
+        }
         if (!markerFile.isNullOrEmpty()) File(modelDir, markerFile).createNewFile()
     }
 

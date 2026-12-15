@@ -1,5 +1,6 @@
 package io.github.xororz.localdream.ui.screens
 
+import io.github.xororz.localdream.data.Dimensity
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
@@ -141,7 +142,11 @@ internal suspend fun checkBackendHealth(
                         .get()
                         .build()
 
-                    val healthy = healthClient.newCall(request).execute().use { it.isSuccessful }
+                    val healthy = if (expectedModelId == Dimensity.ID) {
+                        state is BackendService.BackendState.Running
+                    } else {
+                        healthClient.newCall(request).execute().use { it.isSuccessful }
+                    }
                     // A 200 only proves *some* backend answers on 8081. During a
                     // model switch (and the stop grace window) the previous model
                     // can still be alive, so also require the service to report it

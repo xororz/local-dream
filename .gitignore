@@ -20,3 +20,4 @@ app/src/main/assets/licenses/qnn-*
 
 app/src/main/cpp/build/
 app/src/main/assets/ditlibs
+/app/src/main/assets/anima-tok.bin

@@ -1,5 +1,6 @@
 package io.github.xororz.localdream.service
 
+import io.github.xororz.localdream.data.Dimensity
 import android.app.*
 import android.content.Intent
 import android.os.IBinder
@@ -287,7 +288,7 @@ class BackendService : Service() {
         if (!runtimeDirReady) {
             return
         }
-        val alreadyServing = process?.isAlive == true && serving == want
+        val alreadyServing = (process?.isAlive == true || want.modelId == Dimensity.ID) && serving == want
         if (alreadyServing && !forceRestart) {
             Log.i(TAG, "backend already serving ${want.modelId} ${want.width}x${want.height}")
             updateServing(want)
@@ -484,6 +485,9 @@ class BackendService : Service() {
             val nativeDir = applicationInfo.nativeLibraryDir
             val modelsDir = File(Model.getModelsDir(this), modelId)
 
+            if (modelId == Dimensity.ID) {
+                return Dimensity.model(this)?.isDownloaded == true
+            }
             val executableFile = File(nativeDir, EXECUTABLE_NAME)
 
             if (!executableFile.exists()) {
@@ -731,6 +735,10 @@ class BackendService : Service() {
 
     private fun stopBackend() {
         Log.i(TAG, "to stop backend")
+        if (serving?.modelId == Dimensity.ID) {
+            Dimensity.cancel()
+            updateState(BackendState.Idle)
+        }
         // Mark the upcoming exit as intentional before destroy() so the monitor
         // thread (which wakes the instant the process dies) won't race ahead and
         // report it as a crash.

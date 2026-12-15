@@ -84,5 +84,16 @@
             android:enabled="true"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <uses-native-library android:name="libneuronusdk_adapter.mtk.so" android:required="false" />
+        <uses-native-library android:name="libneuron_adapter_mgvi.so" android:required="false" />
+        <uses-native-library android:name="libneuron_adapter.so" android:required="false" />
+        <uses-native-library android:name="libneuronusdk_adapter.9.mtk.so" android:required="false" />
+        <uses-native-library android:name="libneuronusdk_adapter.10.mtk.so" android:required="false" />
+        <uses-native-library android:name="libneuronservice_adapter.mtk.so" android:required="false" />
+        <uses-native-library android:name="libneuron_runtime.9.so" android:required="false" />
+        <uses-native-library android:name="libneuron_runtime.8.so" android:required="false" />
+        <uses-native-library android:name="libneuron_runtime.so" android:required="false" />
+        <uses-native-library android:name="libneuron_wrapper.so" android:required="false" />
+        <uses-native-library android:name="libneuron_graph_delegate.mtk.so" android:required="false" />
     </application>
 </manifest>

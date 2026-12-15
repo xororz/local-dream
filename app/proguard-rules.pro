@@ -24,3 +24,5 @@
     private androidx.compose.runtime.MutableState frameRect$delegate;
     private androidx.compose.runtime.MutableState imageRect$delegate;
 }
+-keep class com.anima.npu.** { *; }
+-keep class * implements com.anima.npu.NativeBridge$Progress { *; }

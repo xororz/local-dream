@@ -151,7 +151,7 @@ data class Model(
     // These DiT models use RoPE, so the run screen uses
     // independent width/height controls instead of a fixed canvas plus padding.
     val supportsFreeResolution: Boolean
-        get() = isDit
+        get() = isDit && id != Dimensity.ID
 
     // Backend --type value; each type implies the full model file layout.
     val backendType: String
@@ -414,7 +414,7 @@ data class Model(
             }
         }
 
-        private fun markerFileName(ditKind: String): String = when (ditKind) {
+        private fun markerFileName(ditKind: String): String = if (ditKind.startsWith("mtk-")) ditKind else when (ditKind) {
             "zimage" -> "ZIMAGE"
             "klein" -> "KLEIN"
             "qwen21" -> "QWEN_IMAGE_2_1"
@@ -673,6 +673,7 @@ class ModelRepository private constructor(private val context: Context) {
         val customModels = scanCustomModels()
 
         val predefinedModels = mutableListOf<Model>().apply {
+            Dimensity.model(context)?.let { add(it) }
             if (DitEngine.isSupportedDevice()) {
                 add(createZImageTurboModel())
                 add(createFlux2KleinModel())
@@ -1227,6 +1228,7 @@ class ModelRepository private constructor(private val context: Context) {
         // entry on disk and in the UI list, so they are skipped during scan.
         // Keep in sync with the create*Model() functions and UpscalerRepository.
         private val RESERVED_MODEL_IDS = setOf(
+            Dimensity.ID,
             // SDXL (NPU)
             "illustrious_v16", "illustrious_v16_dmd2",
             "cyber_realistic_v10", "cyber_realistic_v10_dmd2",

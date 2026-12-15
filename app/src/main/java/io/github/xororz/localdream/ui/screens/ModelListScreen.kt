@@ -1,5 +1,6 @@
 package io.github.xororz.localdream.ui.screens
 
+import io.github.xororz.localdream.data.Dimensity
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
@@ -1101,7 +1102,7 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                                     }
                                     return@ModelCard
                                 }
-                                if (!Model.isDeviceSupported() && !model.runOnCpu && !model.isCustom) {
+                                if (model.id != Dimensity.ID && !Model.isDeviceSupported() && !model.runOnCpu && !model.isCustom) {
                                     scope.launch {
                                         snackbarHostState.showSnackbar(msgUnsupportNpu)
                                     }

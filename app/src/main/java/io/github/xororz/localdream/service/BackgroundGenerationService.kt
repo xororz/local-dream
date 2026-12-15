@@ -1,5 +1,6 @@
 package io.github.xororz.localdream.service
 
+import io.github.xororz.localdream.data.Dimensity
 import android.app.*
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -123,6 +124,7 @@ class BackgroundGenerationService : Service() {
                 Log.d("GenerationService", "generation interrupted by user")
                 cancelRequested = true
                 activeCall?.cancel()
+                Dimensity.cancel()
                 updateState(GenerationState.Idle)
                 stopSelf()
                 return START_NOT_STICKY
@@ -249,6 +251,7 @@ class BackgroundGenerationService : Service() {
                 ultrafix,
                 ultrafixTileSize,
                 backendHost,
+                intent?.getStringExtra("generation_model_id"),
             )
         }
 
@@ -276,12 +279,28 @@ class BackgroundGenerationService : Service() {
         ultrafix: Boolean,
         ultrafixTileSize: Int,
         backendHost: String,
+        modelId: String?,
     ) = withContext(Dispatchers.IO) {
         // Set once the complete event is fully handled; a socket teardown
         // racing the service shutdown after that point is not an error.
         var completed = false
         try {
             updateState(GenerationState.Progress(0f))
+
+            if (modelId == Dimensity.ID && backendHost == LOCAL_BACKEND_HOST) {
+                check(BackendService.servingModelId.value == modelId)
+                val actualSeed = seed ?: kotlin.random.Random.nextLong(0, 4294967296L)
+                val bitmap = Dimensity.generate(
+                    applicationContext, prompt, steps, actualSeed, { cancelRequested },
+                ) { fraction ->
+                    if (!cancelRequested) updateState(GenerationState.Progress(fraction.coerceIn(0f, 1f)))
+                }
+                updateState(GenerationState.Complete(bitmap, actualSeed))
+                completed = true
+                withTimeoutOrNull(5000L) { _bitmapConsumed.first { it } }
+                stopSelf()
+                return@withContext
+            }
 
             val preferences =
                 applicationContext.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)

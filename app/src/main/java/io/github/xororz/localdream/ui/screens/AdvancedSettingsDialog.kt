@@ -54,6 +54,7 @@ import kotlin.math.roundToInt
 internal fun AdvancedSettingsDialog(
     isSdxl: Boolean,
     isDit: Boolean = false,
+    isDimensity: Boolean = false,
     runOnCpu: Boolean,
     useImg2img: Boolean,
     isRunning: Boolean,
@@ -248,81 +249,83 @@ internal fun AdvancedSettingsDialog(
                     }
                 }
 
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    // Split scheduler id into base + Karras flag so the UI
-                    // can offer one base chip per family plus a single
-                    // Karras switch, instead of listing every combination.
-                    val baseId = scheduler.removeSuffix("_karras")
-                    val karras = scheduler.endsWith("_karras")
-                    val karrasSupported = baseId != "lcm"
-                    val baseOptions = listOf(
-                        "dpm" to "DPM++ 2M",
-                        "dpm_sde" to "DPM++ 2M SDE",
-                        "euler_a" to "Euler A",
-                        "euler" to "Euler",
-                        "lcm" to "LCM",
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            stringResource(R.string.scheduler),
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.weight(1f),
+                if (!isDimensity) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        // Split scheduler id into base + Karras flag so the UI
+                        // can offer one base chip per family plus a single
+                        // Karras switch, instead of listing every combination.
+                        val baseId = scheduler.removeSuffix("_karras")
+                        val karras = scheduler.endsWith("_karras")
+                        val karrasSupported = baseId != "lcm"
+                        val baseOptions = listOf(
+                            "dpm" to "DPM++ 2M",
+                            "dpm_sde" to "DPM++ 2M SDE",
+                            "euler_a" to "Euler A",
+                            "euler" to "Euler",
+                            "lcm" to "LCM",
                         )
-                        Text(
-                            "Karras",
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier
-                                .padding(end = 8.dp)
-                                .alpha(if (karrasSupported) 1f else 0.4f),
-                        )
-                        CompositionLocalProvider(
-                            LocalMinimumInteractiveComponentSize provides Dp.Unspecified,
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Switch(
-                                checked = karras && karrasSupported,
-                                enabled = karrasSupported,
-                                onCheckedChange = { enable ->
-                                    onSchedulerChange(
-                                        if (enable) "${baseId}_karras" else baseId,
-                                    )
-                                },
-                                modifier = Modifier.scale(0.8f),
+                            Text(
+                                stringResource(R.string.scheduler),
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f),
                             )
-                        }
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(
-                            ButtonGroupDefaults.ConnectedSpaceBetween,
-                        ),
-                    ) {
-                        baseOptions.forEachIndexed { index, (id, label) ->
-                            val shapes = when (index) {
-                                0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
-
-                                baseOptions.lastIndex ->
-                                    ButtonGroupDefaults.connectedTrailingButtonShapes()
-
-                                else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
-                            }
-                            ToggleButton(
-                                checked = baseId == id,
-                                onCheckedChange = { checked ->
-                                    if (checked) {
-                                        val nextKarras = karras && id != "lcm"
-                                        onSchedulerChange(
-                                            if (nextKarras) "${id}_karras" else id,
-                                        )
-                                    }
-                                },
-                                shapes = shapes,
+                            Text(
+                                "Karras",
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier
+                                    .padding(end = 8.dp)
+                                    .alpha(if (karrasSupported) 1f else 0.4f),
+                            )
+                            CompositionLocalProvider(
+                                LocalMinimumInteractiveComponentSize provides Dp.Unspecified,
                             ) {
-                                Text(label)
+                                Switch(
+                                    checked = karras && karrasSupported,
+                                    enabled = karrasSupported,
+                                    onCheckedChange = { enable ->
+                                        onSchedulerChange(
+                                            if (enable) "${baseId}_karras" else baseId,
+                                        )
+                                    },
+                                    modifier = Modifier.scale(0.8f),
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(
+                                ButtonGroupDefaults.ConnectedSpaceBetween,
+                            ),
+                        ) {
+                            baseOptions.forEachIndexed { index, (id, label) ->
+                                val shapes = when (index) {
+                                    0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+
+                                    baseOptions.lastIndex ->
+                                        ButtonGroupDefaults.connectedTrailingButtonShapes()
+
+                                    else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+                                }
+                                ToggleButton(
+                                    checked = baseId == id,
+                                    onCheckedChange = { checked ->
+                                        if (checked) {
+                                            val nextKarras = karras && id != "lcm"
+                                            onSchedulerChange(
+                                                if (nextKarras) "${id}_karras" else id,
+                                            )
+                                        }
+                                    },
+                                    shapes = shapes,
+                                ) {
+                                    Text(label)
+                                }
                             }
                         }
                     }
@@ -336,24 +339,26 @@ internal fun AdvancedSettingsDialog(
                     Slider(
                         value = steps,
                         onValueChange = onStepsChange,
-                        valueRange = 1f..50f,
-                        steps = 48,
+                        valueRange = if (isDimensity) 6f..12f else 1f..50f,
+                        steps = if (isDimensity) 5 else 48,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
 
-                Column {
-                    Text(
-                        "CFG Scale: %.1f".format(cfg),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Slider(
-                        value = cfg,
-                        onValueChange = onCfgChange,
-                        valueRange = 1f..30f,
-                        steps = 57,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                if (!isDimensity) {
+                    Column {
+                        Text(
+                            "CFG Scale: %.1f".format(cfg),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Slider(
+                            value = cfg,
+                            onValueChange = onCfgChange,
+                            valueRange = 1f..30f,
+                            steps = 57,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
                 // The free 128-512 slider belongs to SD1.5 CPU. SDXL MNN also runs
                 // on CPU/GPU but renders on the fixed 1024 canvas like every other
