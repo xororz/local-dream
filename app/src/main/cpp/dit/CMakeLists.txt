@@ -52,6 +52,10 @@ apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-pre-v79-groupnorm.patch" "${
 # instead of assuming it, and expose it through ggml_backend_hexagon_dev_get_vmem
 # so DitEngine can size --max-vram from it.
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-v73-vmem-measure.patch" "${SDCPP_DIR}/ggml")
+# v73 (8 Gen 2): a dspqueue read/write failure marks the session lost and returns an error to the
+# caller instead of GGML_ABORT, so the host process survives (and DitEngine can say why). v75+ keeps
+# the upstream abort. Must come after ggml-v73-vmem-measure.patch, whose proc-address hook it extends.
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-soft-fail.patch" "${SDCPP_DIR}/ggml")
 
 set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)

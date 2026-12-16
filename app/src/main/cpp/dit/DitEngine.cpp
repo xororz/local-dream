@@ -85,9 +85,21 @@ struct dit_ctx {
   dit_model_kind kind = DIT_MODEL_Z_IMAGE;
   std::string last_error;
   int preview_interval = 0;
+  // Name of the ggml backend device the diffusion model runs on ("HTP0" by default), and whether
+  // its session lost the DSP queue. A lost HTP session cannot run anything else until the process
+  // restarts, so every later generate() fails fast with the same error instead of touching it.
+  std::string htp_dev_name;
+  bool htp_lost = false;
 };
 
 namespace {
+
+// Stable prefix so a client can recognise this error and show its own text. The wording below it
+// is for logs and for clients that just print the message.
+constexpr const char *kHtpSessionLostMsg =
+    "htp_session_lost: the HTP (DSP) session was lost, most likely because the device ran out of "
+    "memory at this resolution or prompt length. Use a smaller resolution or a shorter prompt, "
+    "then reload the model.";
 
 void forward_log(enum sd_log_level_t level, const char *text, void *) {
   // stable-diffusion.cpp uses the same global progress callback for model
@@ -208,6 +220,19 @@ bool htp_auto_budget(const dit_ctx_params *params, HtpAutoBudget *out) {
   return true;
 }
 
+// Asks the Hexagon backend whether this device's session lost its DSP queue (see
+// ggml_hexagon_session::mark_lost). Only v73 ever reports true: v75+ keeps the upstream abort.
+// Other backends (or a ggml-hexagon without the hook) read as "not lost".
+bool htp_session_lost(const std::string &dev_name) {
+  if (dev_name.empty()) return false;
+  ggml_backend_dev_t dev = ggml_backend_dev_by_name(dev_name.c_str());
+  if (!dev) return false;
+  using lost_fn = bool (*)(ggml_backend_dev_t);
+  auto is_lost = reinterpret_cast<lost_fn>(ggml_backend_reg_get_proc_address(
+      ggml_backend_dev_backend_reg(dev), "ggml_backend_hexagon_dev_session_lost"));
+  return is_lost && is_lost(dev);
+}
+
 }  // namespace
 
 dit_ctx *engine_create(const dit_ctx_params *params) {
@@ -244,6 +269,7 @@ dit_ctx *engine_create(const dit_ctx_params *params) {
 
   auto *ctx = new dit_ctx();
   ctx->kind = params->kind;
+  ctx->htp_dev_name = diffusion_device_name(params->backend);
   ctx->sd = new_sd_ctx(&sd_params);
   if (!ctx->sd) {
     g_create_error = "new_sd_ctx failed";
@@ -266,6 +292,11 @@ bool engine_generate(dit_ctx *ctx, const dit_gen_params *params, dit_progress_cb
   ctx->last_error.clear();
 
   std::lock_guard<std::mutex> lock(g_gen_mutex);
+
+  if (ctx->htp_lost) {
+    ctx->last_error = kHtpSessionLostMsg;
+    return false;
+  }
 
   sd_img_gen_params_t gen;
   sd_img_gen_params_init(&gen);
@@ -370,6 +401,10 @@ bool engine_generate(dit_ctx *ctx, const dit_gen_params *params, dit_progress_cb
 
   if (!ok || image_count < 1 || !images || !images[0].data) {
     ctx->last_error = cancelled ? "cancelled" : "generate_image failed";
+    if (!cancelled && htp_session_lost(ctx->htp_dev_name)) {
+      ctx->htp_lost = true;
+      ctx->last_error = kHtpSessionLostMsg;
+    }
     if (images) free_sd_images(images, std::max(0, image_count));
     return false;
   }
