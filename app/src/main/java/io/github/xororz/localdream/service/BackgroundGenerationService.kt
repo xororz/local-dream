@@ -287,11 +287,11 @@ class BackgroundGenerationService : Service() {
         try {
             updateState(GenerationState.Progress(0f))
 
-            if (modelId == Dimensity.ID && backendHost == LOCAL_BACKEND_HOST) {
+            if (Dimensity.owns(modelId) && backendHost == LOCAL_BACKEND_HOST) {
                 check(BackendService.servingModelId.value == modelId)
                 val actualSeed = seed ?: kotlin.random.Random.nextLong(0, 4294967296L)
                 val bitmap = Dimensity.generate(
-                    applicationContext, prompt, steps, actualSeed, { cancelRequested },
+                    applicationContext, requireNotNull(modelId), width, height, prompt, steps, actualSeed, { cancelRequested },
                 ) { fraction ->
                     if (!cancelRequested) updateState(GenerationState.Progress(fraction.coerceIn(0f, 1f)))
                 }

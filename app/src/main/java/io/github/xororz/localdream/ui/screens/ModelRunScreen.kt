@@ -439,7 +439,7 @@ fun ModelRunScreen(
     // would hit SharedPreferences in the hottest path of this composable.
     // In remote mode the img2img capability is the host's, not this device's.
     val localUseImg2img = remember { preferences.getBoolean("use_img2img", true) }
-    val useImg2img = if (modelId == Dimensity.ID) false else if (isRemote) remoteRepository.useImg2img else localUseImg2img
+    val useImg2img = if (Dimensity.owns(modelId)) false else if (isRemote) remoteRepository.useImg2img else localUseImg2img
     val enableTagAutocomplete = remember { preferences.getBoolean("enable_tag_autocomplete", true) }
     val tagSuggestionCount = 128
     val tagAutocompleteRepository = remember { TagAutocompleteRepository.getInstance(context) }
@@ -658,7 +658,7 @@ fun ModelRunScreen(
 
     val onStepsChange = remember {
         { value: Float ->
-            steps = if (modelId == Dimensity.ID) value.coerceIn(6f, 12f) else value
+            steps = if (Dimensity.owns(modelId)) value.coerceIn(6f, 12f) else value
             saveAllFields()
         }
     }
@@ -710,7 +710,7 @@ fun ModelRunScreen(
     promptField.onTextCommitted = { saveAllFields() }
     negativePromptField.onTextCommitted = { saveAllFields() }
 
-    if (modelId != Dimensity.ID) {
+    if (!Dimensity.owns(modelId)) {
         PromptTokenCountEffect(promptField, backendReady = backendReady, backendHost = backendHost)
         PromptTokenCountEffect(negativePromptField, backendReady = backendReady, backendHost = backendHost)
     }
@@ -1380,7 +1380,9 @@ fun ModelRunScreen(
     }
 
     LaunchedEffect(modelId, model?.runOnCpu) {
-        if (model?.runOnCpu == false && !model.usesFixedCanvas && !model.isDit) {
+        if (Dimensity.owns(modelId)) {
+            availableResolutions = Dimensity.sizes(modelId)
+        } else if (model?.runOnCpu == false && !model.usesFixedCanvas && !model.isDit) {
             val baseResolution = Resolution(512, 512)
             // Remote models report the host's patch resolutions in the
             // catalog; local ones are scanned from the model directory.
@@ -1420,8 +1422,10 @@ fun ModelRunScreen(
             // non-1:1 ratio would silently fall back to 1024x1024 anyway.
             aspectRatio = if (useImg2img) prefs.aspectRatio else "1:1"
 
+            val sizes = Dimensity.sizes(modelId)
+            val selectedSize = sizes.find { it.width == prefs.width && it.height == prefs.height } ?: sizes.firstOrNull()
             currentWidth = when {
-                model.id == Dimensity.ID -> 512
+                selectedSize != null -> selectedSize.width
                 model.usesFixedCanvas -> 1024
 
                 prefs.width == -1 -> defaultGenerationSize(
@@ -1433,7 +1437,7 @@ fun ModelRunScreen(
                 else -> if (model.isDit) snapDitSize(prefs.width.toFloat()) else prefs.width
             }
             currentHeight = when {
-                model.id == Dimensity.ID -> 512
+                selectedSize != null -> selectedSize.height
                 model.usesFixedCanvas -> 1024
 
                 prefs.height == -1 -> defaultGenerationSize(
@@ -1818,6 +1822,10 @@ fun ModelRunScreen(
             destructiveConfirm = true,
             onConfirm = {
                 val defaults = model?.defaults ?: GenerationDefaults.GLOBAL
+                Dimensity.sizes(modelId).firstOrNull()?.let {
+                    currentWidth = it.width
+                    currentHeight = it.height
+                }
                 steps = defaults.steps
                 cfg = defaults.cfg
                 seed = defaults.seed
@@ -1835,12 +1843,12 @@ fun ModelRunScreen(
                         steps = defaults.steps,
                         cfg = defaults.cfg,
                         seed = defaults.seed,
-                        width = defaultGenerationSize(
+                        width = Dimensity.sizes(modelId).firstOrNull()?.width ?: defaultGenerationSize(
                             model?.usesFixedCanvas == true,
                             model?.runOnCpu == true,
                             model?.isDit == true,
                         ),
-                        height = defaultGenerationSize(
+                        height = Dimensity.sizes(modelId).firstOrNull()?.height ?: defaultGenerationSize(
                             model?.usesFixedCanvas == true,
                             model?.runOnCpu == true,
                             model?.isDit == true,
@@ -2047,7 +2055,7 @@ fun ModelRunScreen(
                                 AdvancedSettingsDialog(
                                     isSdxl = model?.usesFixedCanvas == true,
                                     isDit = model?.supportsFreeResolution == true,
-                                    isDimensity = modelId == Dimensity.ID,
+                                    isDimensity = Dimensity.owns(modelId),
                                     onDitWidthChange = onDitWidthChange,
                                     onDitHeightChange = onDitHeightChange,
                                     runOnCpu = model?.runOnCpu ?: false,
@@ -2177,7 +2185,7 @@ fun ModelRunScreen(
                             },
                         )
 
-                        if (modelId != Dimensity.ID) {
+                        if (!Dimensity.owns(modelId)) {
                             ControlledPromptTagTextField(
                                 controller = negativePromptField,
                                 autocompleteAvailable = tagAutocompleteAvailable,
@@ -3690,7 +3698,7 @@ fun ModelRunScreen(
                 if (ParamShareField.PROMPT in selectedFields) {
                     promptField.replaceText(params.prompt)
                 }
-                if (modelId != Dimensity.ID && ParamShareField.NEGATIVE_PROMPT in selectedFields) {
+                if (!Dimensity.owns(modelId) && ParamShareField.NEGATIVE_PROMPT in selectedFields) {
                     negativePromptField.replaceText(params.negativePrompt)
                 }
                 // An UltraFix image was produced by the tiled img2img repair pass,
@@ -3707,10 +3715,10 @@ fun ModelRunScreen(
                         )
                         ultrafixDenoiseSteps = ultrafixDenoiseSteps.coerceIn(0, maxDenoiseSteps)
                     } else {
-                        steps = if (modelId == Dimensity.ID) params.steps.coerceIn(6, 12).toFloat() else params.steps.toFloat()
+                        steps = if (Dimensity.owns(modelId)) params.steps.coerceIn(6, 12).toFloat() else params.steps.toFloat()
                     }
                 }
-                if (modelId != Dimensity.ID && ParamShareField.CFG in selectedFields) {
+                if (!Dimensity.owns(modelId) && ParamShareField.CFG in selectedFields) {
                     cfg = params.cfg
                 }
                 if (ParamShareField.SEED in selectedFields) {
@@ -3981,13 +3989,13 @@ fun ModelRunScreen(
                 if (ParamShareField.PROMPT in selectedFields) {
                     imported.prompt?.let { promptField.replaceText(it) }
                 }
-                if (modelId != Dimensity.ID && ParamShareField.NEGATIVE_PROMPT in selectedFields) {
+                if (!Dimensity.owns(modelId) && ParamShareField.NEGATIVE_PROMPT in selectedFields) {
                     imported.negativePrompt?.let { negativePromptField.replaceText(it) }
                 }
                 if (ParamShareField.STEPS in selectedFields) {
-                    imported.steps?.let { steps = if (modelId == Dimensity.ID) it.toFloat().coerceIn(6f, 12f) else it.toFloat() }
+                    imported.steps?.let { steps = if (Dimensity.owns(modelId)) it.toFloat().coerceIn(6f, 12f) else it.toFloat() }
                 }
-                if (modelId != Dimensity.ID && ParamShareField.CFG in selectedFields) {
+                if (!Dimensity.owns(modelId) && ParamShareField.CFG in selectedFields) {
                     imported.cfg?.let { cfg = it }
                 }
                 if (ParamShareField.SEED in selectedFields) {

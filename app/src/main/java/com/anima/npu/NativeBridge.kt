@@ -12,6 +12,7 @@ object NativeBridge {
 
     external fun nativeNeuronMajor(): Int
     external fun nativeSetDitRequireAot(required: Boolean)
+    external fun nativeSetInpaintBox(x: Int, y: Int, width: Int, height: Int): String
     external fun nativeSetGrid(rows: Int, columns: Int, rope: String): String
     external fun nativeSetVaeScales(input: Float, output: Float)
     external fun nativeLoad(

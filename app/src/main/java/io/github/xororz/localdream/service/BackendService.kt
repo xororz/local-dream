@@ -288,7 +288,7 @@ class BackendService : Service() {
         if (!runtimeDirReady) {
             return
         }
-        val alreadyServing = (process?.isAlive == true || want.modelId == Dimensity.ID) && serving == want
+        val alreadyServing = (process?.isAlive == true || Dimensity.owns(want.modelId)) && serving == want
         if (alreadyServing && !forceRestart) {
             Log.i(TAG, "backend already serving ${want.modelId} ${want.width}x${want.height}")
             updateServing(want)
@@ -485,8 +485,8 @@ class BackendService : Service() {
             val nativeDir = applicationInfo.nativeLibraryDir
             val modelsDir = File(Model.getModelsDir(this), modelId)
 
-            if (modelId == Dimensity.ID) {
-                return Dimensity.model(this)?.isDownloaded == true
+            if (Dimensity.owns(modelId)) {
+                return Dimensity.models(this).any { it.id == modelId && it.isDownloaded }
             }
             val executableFile = File(nativeDir, EXECUTABLE_NAME)
 
@@ -735,7 +735,7 @@ class BackendService : Service() {
 
     private fun stopBackend() {
         Log.i(TAG, "to stop backend")
-        if (serving?.modelId == Dimensity.ID) {
+        if (Dimensity.owns(serving?.modelId)) {
             Dimensity.cancel()
             updateState(BackendState.Idle)
         }

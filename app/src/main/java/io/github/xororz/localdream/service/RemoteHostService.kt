@@ -156,7 +156,7 @@ class RemoteHostService : Service() {
             val catalog = RemoteCatalog(
                 useImg2img = preferences.getBoolean("use_img2img", true),
                 models = repository.models
-                    .filter { it.isDownloaded && it.id != Dimensity.ID }
+                    .filter { it.isDownloaded && !Dimensity.owns(it.id) }
                     .map { model -> toRemoteInfo(context, model) },
                 upscalers = installedUpscalers(context),
             )
@@ -173,7 +173,7 @@ class RemoteHostService : Service() {
             } else {
                 val repository = ModelRepository.getInstance(applicationContext)
                 runBlocking { repository.ensureLoaded() }
-                val model = repository.models.find { it.id != Dimensity.ID && it.id == modelId && it.isDownloaded }
+                val model = repository.models.find { !Dimensity.owns(it.id) && it.id == modelId && it.isDownloaded }
                     ?: return RemoteHostServer.Response(
                         404,
                         JSONObject().put("error", "model not found"),

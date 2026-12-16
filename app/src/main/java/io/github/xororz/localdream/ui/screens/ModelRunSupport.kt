@@ -142,7 +142,7 @@ internal suspend fun checkBackendHealth(
                         .get()
                         .build()
 
-                    val healthy = if (expectedModelId == Dimensity.ID) {
+                    val healthy = if (Dimensity.owns(expectedModelId)) {
                         state is BackendService.BackendState.Running
                     } else {
                         healthClient.newCall(request).execute().use { it.isSuccessful }

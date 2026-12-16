@@ -1102,7 +1102,7 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                                     }
                                     return@ModelCard
                                 }
-                                if (model.id != Dimensity.ID && !Model.isDeviceSupported() && !model.runOnCpu && !model.isCustom) {
+                                if (!Dimensity.owns(model.id) && !Model.isDeviceSupported() && !model.runOnCpu && !model.isCustom) {
                                     scope.launch {
                                         snackbarHostState.showSnackbar(msgUnsupportNpu)
                                     }
@@ -2207,7 +2207,9 @@ fun ModelCard(
                         )
                         InfoChip(
                             icon = Icons.Default.AspectRatio,
-                            label = if (model.runOnCpu) {
+                            label = if (Dimensity.owns(model.id)) {
+                                Dimensity.sizes(model.id).singleOrNull()?.toString() ?: "1MP"
+                            } else if (model.runOnCpu) {
                                 "128~512"
                             } else {
                                 "${model.generationSize}×${model.generationSize}"

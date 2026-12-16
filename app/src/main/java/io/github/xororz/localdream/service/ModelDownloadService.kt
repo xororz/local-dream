@@ -276,19 +276,26 @@ class ModelDownloadService : Service() {
             remote to local
         }
 
+        // A runtime change can replace files with identical names. Invalidate
+        // old markers before replacing the first part, including interrupted updates.
+        if (Dimensity.owns(modelId)) {
+            modelDir.listFiles()?.filter { it.isFile && it.name.startsWith("mtk-") }?.forEach {
+                if (!it.delete()) throw IOException("Cannot invalidate ${it.name}")
+            }
+        }
         val sizes = parts.associate { (remote, _) -> remote to remoteSize("$base/$remote") }
         val totalBytes = sizes.values.sumOf { it.coerceAtLeast(0L) }
         var completedBytes = 0L
 
         for ((remote, local) in parts) {
             val dest = File(modelDir, local)
-            val anima = modelId == Dimensity.ID
+            val anima = Dimensity.owns(modelId)
             if (anima) dest.parentFile?.mkdirs()
             val expected = sizes[remote] ?: -1L
-            if (dest.exists() && expected > 0 && dest.length() == expected &&
+            if (dest.isFile && (if (expected > 0) dest.length() == expected else anima) &&
                 (!anima || Dimensity.valid(this@ModelDownloadService, remote, dest))
             ) {
-                completedBytes += expected
+                completedBytes += dest.length()
                 Log.i(TAG, "Package file already complete: $local")
                 continue
             }
@@ -312,9 +319,6 @@ class ModelDownloadService : Service() {
 
         // Written last: it is what marks the package complete to the scanner,
         // so an interrupted download never looks like an installed model.
-        if (modelId == Dimensity.ID) {
-            modelDir.listFiles()?.filter { it.isFile && it.name.startsWith("mtk-") }?.forEach { it.delete() }
-        }
         if (!markerFile.isNullOrEmpty()) File(modelDir, markerFile).createNewFile()
     }
 
@@ -329,8 +333,9 @@ class ModelDownloadService : Service() {
     private fun discardPartialFiles(modelType: String, modelId: String) {
         if (modelType != TYPE_MULTI_FILE) return
         val modelDir = File(getModelsDir(), modelId)
-        modelDir.listFiles { file -> file.isFile && file.name.endsWith(".part") }
-            ?.forEach { part ->
+        listOf(modelDir, File(modelDir, "dla")).flatMap { dir ->
+            dir.listFiles { file -> file.isFile && file.name.endsWith(".part") }.orEmpty().toList()
+        }.forEach { part ->
                 if (part.delete()) Log.i(TAG, "Removed partial file ${part.name}")
             }
     }

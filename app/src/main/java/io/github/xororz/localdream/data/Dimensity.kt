@@ -10,9 +10,11 @@ import java.text.Normalizer
 import org.json.JSONObject
 
 object Dimensity {
-    const val ID = "anima-mtk-512"
+    fun owns(id: String?): Boolean = id != null && id in AnimaCatalog.ids
+
+    fun sizes(id: String): List<Resolution> = AnimaCatalog.sizes(id)
+
     private const val BASE = "https://www.modelscope.cn/models/ledi123456789/anima-npu-dimensity9400/resolve/master"
-    private val graphs = listOf("dva1", "dva2", "dva3", "ditc1c").map { "${it}_w8_w16L1024s4" }
     private val qwen = Regex(
         """(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+""",
     )
@@ -21,43 +23,38 @@ object Dimensity {
         JSONObject(it.readText())
     }
 
-    fun model(context: Context): Model? {
+    private fun device(): Pair<String, Int>? {
         if (Build.VERSION.SDK_INT < 31) return null
         val soc = Regex("mt[0-9]{4}").find("${Build.SOC_MODEL} ${Build.HARDWARE}".lowercase())?.value ?: return null
-        val catalog = hashes(context)
-        if (!catalog.has("aot/$soc/${graphs.first()}.dla")) return null
         val major = runCatching { NativeBridge.nativeNeuronMajor() }.getOrNull() ?: return null
-        val variant = when {
-            major >= 9 -> "/np9"
-            major == 7 -> "/np7"
-            else -> ""
+        return soc to major
+    }
+
+    fun models(context: Context): List<Model> {
+        val (soc, major) = device() ?: return emptyList()
+        val catalog = hashes(context)
+        return AnimaCatalog.packages(soc, major, catalog::has).map { pack ->
+            val kind = "mtk-$soc-np$major-v2"
+            val sizes = sizes(pack.id)
+            val label = if (sizes.size == 1) sizes.first().toString() else "1MP"
+            Model(
+                id = pack.id,
+                name = pack.title,
+                description = "$soc · Neuron $major · $label · 6–12 steps · CFG 1",
+                baseUrl = BASE,
+                generationSize = sizes.first().width,
+                approximateSize = when {
+                    pack.graphs.size == 7 -> "3.9 GB"
+                    pack.adapter != null -> "3.8 GB"
+                    else -> "3.4 GB"
+                },
+                codeDefaults = ModelConfig(steps = 8f, cfg = 1f, negativePrompt = ""),
+                isAnima = true,
+                ditKind = kind,
+                packageFiles = pack.files,
+                isDownloaded = Model.isDitPackageDownloaded(context, pack.id, kind, pack.files),
+            )
         }
-        val prefix = "aot/$soc$variant"
-        if (!catalog.has("$prefix/${graphs.first()}.dla")) return null
-        val files = buildList {
-            for (graph in graphs) {
-                add("aot/stub/$graph.npug")
-                add("$prefix/$graph.dla|dla/$graph.dla")
-            }
-            if (catalog.has("$prefix/vaedec_64.dla")) add("$prefix/vaedec_64.dla|dla/vaedec_64.dla")
-            add("models/miaomiao8/vaedec_64.npug")
-            add("models/miaomiao8/rope_32x32.bin")
-            for (step in 6..12) add("models/miaomiao8/modsq16s4_1024_$step.bin")
-            add("models/miaomiao8/text.bin")
-        }
-        val kind = "mtk-$soc-np$major"
-        return Model(
-            id = ID,
-            name = "MiaoMiao Anima · Dimensity",
-            description = "$soc · Neuron $major · 512×512 · 6–12 steps · Text to image · CFG 1",
-            baseUrl = BASE,
-            approximateSize = "3.4 GB",
-            codeDefaults = ModelConfig(steps = 8f, cfg = 1f, negativePrompt = ""),
-            isAnima = true,
-            ditKind = kind,
-            packageFiles = files,
-            isDownloaded = Model.isDitPackageDownloaded(context, ID, kind, files),
-        )
     }
 
     fun valid(context: Context, remote: String, file: File): Boolean {
@@ -82,6 +79,9 @@ object Dimensity {
     @Synchronized
     fun generate(
         context: Context,
+        modelId: String,
+        width: Int,
+        height: Int,
         prompt: String,
         steps: Int,
         seed: Long,
@@ -89,7 +89,10 @@ object Dimensity {
         progress: (Float) -> Unit,
     ): Bitmap {
         require(steps in 6..12)
-        val dir = File(Model.getModelsDir(context), ID)
+        val (soc, major) = checkNotNull(device())
+        val pack = AnimaCatalog.packages(soc, major, hashes(context)::has).single { it.id == modelId }
+        val grid = pack.canvas(Resolution(width, height))
+        val dir = File(Model.getModelsDir(context), modelId)
         fun path(name: String) = File(dir, name).absolutePath
         fun checkResult(result: String) {
             check(!cancelled()) { "Cancelled" }
@@ -102,34 +105,40 @@ object Dimensity {
         active = true
         try {
             check(!cancelled())
-            val text = path("text.bin")
+            val text = path("text.bin") + (pack.adapter?.let { "|" + path(it) } ?: "")
             checkResult(bridge.nativeLoadText(text, tokenizer.absolutePath))
             val pieces = qwen.findAll(Normalizer.normalize(prompt, Normalizer.Form.NFC)).map { it.value }.toList()
             val words = Normalizer.normalize(prompt, Normalizer.Form.NFKC).split(Regex("""\p{javaWhitespace}+"""))
                 .filter { it.isNotEmpty() }.map { "▁$it" }.ifEmpty { listOf("▁") }
-            checkResult(bridge.nativeEncodePrompt(pieces.toTypedArray(), words.toTypedArray(), 256, "$text|256|$prompt"))
+            checkResult(bridge.nativeEncodePrompt(pieces.toTypedArray(), words.toTypedArray(), pack.tokens, "$text|${pack.tokens}|$prompt"))
             bridge.nativeSetDitRequireAot(true)
-            // First input and output tensor scales from the SHA-pinned vaedec_64.npug v1 header.
-            bridge.nativeSetVaeScales(0.0001901989f, 0.000040656458f)
-            checkResult(bridge.nativeSetGrid(32, 32, path("rope_32x32.bin")))
+            bridge.nativeSetVaeScales(grid.inputScale, grid.outputScale)
+            checkResult(bridge.nativeSetGrid(grid.rows, grid.columns, path(grid.rope)))
             checkResult(
                 bridge.nativeLoad(
-                    graphs.map { path("$it.npug") }.toTypedArray(),
-                    path("vaedec_64.npug"),
-                    path("modsq16s4_1024_$steps.bin"),
+                    pack.graphs.map { path("$it.npug") }.toTypedArray(),
+                    path("${grid.vae}.npug"),
+                    path("${pack.mods}_$steps.bin"),
                     cache.absolutePath,
                     { done, total -> progress(0.15f * done / total.coerceAtLeast(1)) },
-                    0, 0, 3700,
+                    0, 0, pack.memoryMb,
                 ),
             )
+            val x = (grid.width - width) / 2
+            val y = (grid.height - height) / 2
+            if (width != grid.width || height != grid.height) {
+                bridge.nativeSetInpaintBox(x, y, width, height)
+            } else {
+                bridge.nativeSetInpaintBox(0, 0, 0, 0)
+            }
             val pixels = bridge.nativeGenerate(
                 steps, seed,
                 { done, total -> progress(0.15f + 0.85f * done / total.coerceAtLeast(1)) },
                 DoubleArray(6),
             )
-            check(pixels != null && pixels.size == 512 * 512) { bridge.nativeLastError() }
+            check(pixels != null && pixels.size == grid.width * grid.height) { bridge.nativeLastError() }
             check(!cancelled())
-            return Bitmap.createBitmap(pixels, 512, 512, Bitmap.Config.ARGB_8888)
+            return Bitmap.createBitmap(pixels, y * grid.width + x, grid.width, width, height, Bitmap.Config.ARGB_8888)
         } finally {
             active = false
             bridge.nativeRelease()

@@ -210,7 +210,7 @@ internal fun AdvancedSettingsDialog(
                         )
                     }
                 }
-                if (!runOnCpu && !isSdxl && !isDit && availableResolutions.isNotEmpty()) {
+                if (availableResolutions.isNotEmpty() && (isDimensity || (!runOnCpu && !isSdxl && !isDit))) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         Text(
                             stringResource(R.string.resolution),
