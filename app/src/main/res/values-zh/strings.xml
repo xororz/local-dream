@@ -75,6 +75,8 @@
     <string name="got_it">知道了!</string>
     <string name="yes">是</string>
     <string name="about_app">须知</string>
+    <string name="dimensity_intro">本版支持在部分联发科天玑设备上使用 NPU 离线文生图。\n\n打开 DiT 标签页，应用会根据芯片和 Neuron 运行时版本，只显示有匹配模型文件的档位。\n\nRealSkin 1MP 和 Harem 1.6 1MP 可在画图工作台的高级设置中切换分辨率。旧版 MiaoMiao Anima 固定为 768×1024。\n\n首次使用需从 ModelScope 下载模型。建议连接 Wi-Fi，并为每个模型预留至少 5 GB 空间。\n\n上游项目\nhttps://github.com/xororz/local-dream</string>
+    <string name="dimensity_download_hint">下载 %s？模型文件来自 ModelScope，建议连接 Wi-Fi 并预留至少 5 GB 空间。下载期间请勿退出应用。</string>
     <string name="must_read">此APP支持在CPU/GPU和部分高通NPU上运行stable diffusion图像生成。\n\n支持在 Hexagon V68 架构及以上的骁龙 NPU 上运行 SD1.5 模型。\n\n支持在骁龙 8 Gen 3 及更新的设备上运行 SDXL 模型。\n\n若您的芯片不在上述范围内，则只能使用 CPU/GPU 运行。\n\n本项目在 https://github.com/xororz/local-dream 开源，可以在github上查看源代码或提交问题\n\n文档：https://ld.chino.icu</string>
     <string name="help">帮助</string>
     <string name="more_options">更多</string>

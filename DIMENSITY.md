@@ -1,6 +1,6 @@
-# Dimensity Anima test build 2
+# Dimensity Anima support
 
-Open DiT for local text-to-image generation. The app reads the SoC and the Neuron runtime major, then checks every required file against the bundled ModelScope inventory for `ledi123456789/anima-npu-dimensity9400`. It checks SHA-256 during installation. This is a snapshot, so newly published variants require a catalog update.
+Open DiT for local text-to-image generation. The app reads the SoC and the Neuron runtime major, then checks every required file against the bundled ModelScope inventory for `ledi123456789/anima-npu-dimensity9400`. The app uses the published file sizes for package progress and verifies each file against its SHA-256 digest before installation. This is a snapshot, so newly published variants require a catalog update.
 
 | Platform | Neuron 8 or 9 presets |
 | --- | --- |

@@ -149,7 +149,7 @@ class ModelDownloadService : Service() {
                 if (modelType == TYPE_MULTI_FILE) {
                     downloadPackageFiles(modelId, modelName, fileUrl, fileNames, markerFile)
                     _downloadState.value = DownloadState.Success(modelId)
-                    updateNotification(modelName, 100f, true)
+                    updateNotification(modelName, 1f, success = true)
                     withContext(Dispatchers.Main) {
                         kotlinx.coroutines.delay(2000)
                         _downloadState.value = DownloadState.Idle
@@ -211,7 +211,7 @@ class ModelDownloadService : Service() {
                 tempFile = null
 
                 _downloadState.value = DownloadState.Success(modelId)
-                updateNotification(modelName, 100f, true)
+                updateNotification(modelName, 1f, success = true)
 
                 withContext(Dispatchers.Main) {
                     kotlinx.coroutines.delay(2000)
@@ -254,7 +254,7 @@ class ModelDownloadService : Service() {
      * A file that is already there at its published size is kept, so a
      * download interrupted after 6 of 8GB resumes on the next attempt instead
      * of starting over. Progress is reported across the whole package, using
-     * the sizes a HEAD request reports up front.
+     * the pinned Anima inventory or HEAD responses for other providers.
      */
     private suspend fun downloadPackageFiles(
         modelId: String,
@@ -283,13 +283,17 @@ class ModelDownloadService : Service() {
                 if (!it.delete()) throw IOException("Cannot invalidate ${it.name}")
             }
         }
-        val sizes = parts.associate { (remote, _) -> remote to remoteSize("$base/$remote") }
-        val totalBytes = sizes.values.sumOf { it.coerceAtLeast(0L) }
+        val anima = Dimensity.owns(modelId)
+        val sizes = if (anima) {
+            Dimensity.publishedSizes(this@ModelDownloadService, parts.map { it.first })
+        } else {
+            parts.associate { (remote, _) -> remote to remoteSize("$base/$remote") }
+        }
+        val totalBytes = DownloadMeter.total(parts.map { sizes.getValue(it.first) })
         var completedBytes = 0L
 
         for ((remote, local) in parts) {
             val dest = File(modelDir, local)
-            val anima = Dimensity.owns(modelId)
             if (anima) dest.parentFile?.mkdirs()
             val expected = sizes[remote] ?: -1L
             if (dest.isFile && (if (expected > 0) dest.length() == expected else anima) &&
@@ -308,13 +312,13 @@ class ModelDownloadService : Service() {
                 packageOffset = completedBytes,
                 packageTotal = totalBytes,
             )
-            if (anima && !Dimensity.valid(this@ModelDownloadService, remote, part)) {
+            if (anima && (part.length() != expected || !Dimensity.valid(this@ModelDownloadService, remote, part))) {
                 part.delete()
-                throw IOException("SHA-256 mismatch: $local")
+                throw IOException("Size or SHA-256 mismatch: $local")
             }
             if (dest.exists()) dest.delete()
             if (!part.renameTo(dest)) throw IOException("Failed to install $local")
-            completedBytes += if (expected > 0) expected else dest.length()
+            completedBytes += dest.length()
         }
 
         // Written last: it is what marks the package complete to the scanner,
@@ -360,7 +364,7 @@ class ModelDownloadService : Service() {
         modelId: String,
         modelName: String,
         packageOffset: Long = 0L,
-        packageTotal: Long = 0L,
+        packageTotal: Long? = null,
     ) = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url(url)
@@ -389,12 +393,8 @@ class ModelDownloadService : Service() {
                         if (currentTime - lastUpdateTime >= 500 || downloadedBytes == totalBytes) {
                             lastUpdateTime = currentTime
                             val reportedDone = packageOffset + downloadedBytes
-                            val reportedTotal = if (packageTotal > 0) packageTotal else totalBytes
-                            val progress = if (reportedTotal > 0) {
-                                reportedDone.toFloat() / reportedTotal
-                            } else {
-                                0f
-                            }
+                            val reportedTotal = packageTotal ?: totalBytes
+                            val progress = DownloadMeter.fraction(reportedDone, reportedTotal)
 
                             _downloadState.value = DownloadState.Downloading(
                                 modelId,

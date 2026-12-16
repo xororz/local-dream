@@ -23,9 +23,16 @@ object Dimensity {
         JSONObject(it.readText())
     }
 
-    private fun device(): Pair<String, Int>? {
+    fun showIntro(context: Context): Boolean =
+        chip() != null && File(context.applicationInfo.nativeLibraryDir, "libanima.so").isFile
+
+    private fun chip(): String? {
         if (Build.VERSION.SDK_INT < 31) return null
-        val soc = Regex("mt[0-9]{4}").find("${Build.SOC_MODEL} ${Build.HARDWARE}".lowercase())?.value ?: return null
+        return Regex("mt[0-9]{4}").find("${Build.SOC_MODEL} ${Build.HARDWARE}".lowercase())?.value
+    }
+
+    private fun device(): Pair<String, Int>? {
+        val soc = chip() ?: return null
         val major = runCatching { NativeBridge.nativeNeuronMajor() }.getOrNull() ?: return null
         return soc to major
     }
@@ -57,6 +64,11 @@ object Dimensity {
         }
     }
 
+    fun publishedSizes(context: Context, paths: List<String>): Map<String, Long> {
+        val catalog = hashes(context)
+        return paths.associateWith { catalog.getJSONObject(it).getLong("size").also { size -> require(size > 0) } }
+    }
+
     fun valid(context: Context, remote: String, file: File): Boolean {
         val digest = MessageDigest.getInstance("SHA-256")
         file.inputStream().use { input ->
@@ -67,7 +79,7 @@ object Dimensity {
                 digest.update(buffer, 0, count)
             }
         }
-        return digest.digest().joinToString("") { "%02x".format(it) } == hashes(context).getString(remote)
+        return digest.digest().joinToString("") { "%02x".format(it) } == hashes(context).getJSONObject(remote).getString("sha256")
     }
 
     @Volatile private var active = false

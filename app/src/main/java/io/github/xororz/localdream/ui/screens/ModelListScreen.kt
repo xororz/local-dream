@@ -311,9 +311,11 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
 
     var showHelpDialog by remember { mutableStateOf(false) }
 
+    val dimensityIntro = remember { Dimensity.showIntro(context) }
+    val introKey = if (dimensityIntro) "first_dimensity_intro" else "is_first_launch"
     val isFirstLaunch = remember {
         context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
-            .getBoolean("is_first_launch", true)
+            .getBoolean(introKey, true)
     }
 
     // Collected (not keyed on the state) so a state transition cannot cancel
@@ -373,7 +375,7 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
             // Written here instead of inside remember: composition may be
             // discarded, effects only run once it is committed.
             context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
-                .edit { putBoolean("is_first_launch", false) }
+                .edit { putBoolean(introKey, false) }
         }
         scope.launch {
             currentBaseUrl = generationPreferences.getBaseUrl()
@@ -448,7 +450,7 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                         .verticalScroll(rememberScrollState())
                         .padding(vertical = 8.dp),
                 ) {
-                    val mustReadText = stringResource(R.string.must_read)
+                    val mustReadText = stringResource(if (dimensityIntro) R.string.dimensity_intro else R.string.must_read)
                     val linkColor = MaterialTheme.colorScheme.primary
 
                     val annotatedString = buildAnnotatedString {
@@ -812,7 +814,8 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                 onDismissRequest = { showDownloadConfirm = null },
                 title = { Text(stringResource(R.string.download_model)) },
                 text = {
-                    Text(stringResource(R.string.download_model_hint, model.name))
+                    val hint = if (Dimensity.owns(model.id)) R.string.dimensity_download_hint else R.string.download_model_hint
+                    Text(stringResource(hint, model.name))
                 },
                 confirmButton = {
                     TextButton(
@@ -1921,15 +1924,19 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                SmoothLinearWavyProgressIndicator(
-                    progress = progress.progress,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
+                val downloaded = formatBytes(progress.downloadedBytes)
+                val label = if (progress.totalBytes > 0L) {
+                    SmoothLinearWavyProgressIndicator(
+                        progress = progress.progress,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    "${(progress.progress * 100).toInt()}% - $downloaded / ${formatBytes(progress.totalBytes)}"
+                } else {
+                    ContainedLoadingIndicator()
+                    downloaded
+                }
                 Text(
-                    text = "${(progress.progress * 100).toInt()}% - ${formatBytes(progress.downloadedBytes)} / ${
-                        formatBytes(progress.totalBytes)
-                    }",
+                    text = label,
                     style = MaterialTheme.typography.bodyMedium.copy(
                         fontFeatureSettings = "tnum",
                     ),

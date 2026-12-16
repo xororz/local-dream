@@ -2,7 +2,8 @@
 
 # Local Dream <img src="./assets/icon.png" width="32" alt="Local Dream">
 
-**Android Stable Diffusion with Snapdragon NPU acceleration**  
+**On-device image generation with Snapdragon and MediaTek Dimensity NPUs**
+
 _Also supports CPU/GPU inference_
 
 <img src="./assets/demo1.jpg" alt="App Demo" width="800">
@@ -16,12 +17,13 @@ This project is **now open sourced and completely free**. Hope you enjoy it!
 If you like it, please consider [sponsor](#-support-this-project) this project.
 
 > [!NOTE]
-> Currently focused on SD1.5 and SDXL models. SD2.1 is no longer maintained due to poor quality and limited popularity.
+> Stable Diffusion support focuses on SD1.5 and SDXL. SD2.1 is no longer maintained due to poor quality and limited popularity.
 >
 > **NPU support:**
 >
 > - SD1.5 models are supported on Snapdragon NPUs with Hexagon V68 architecture or newer.
 > - SDXL models are supported on Snapdragon 8 Gen 3 and newer devices.
+> - Builds with the Anima runtime support local text-to-image generation on selected MediaTek Dimensity NPUs. Open **DiT** to see compatible RealSkin 1MP, Harem 1.6 1MP and legacy Anima 768×1024 packages. See [Dimensity support](DIMENSITY.md) for device compatibility and build instructions.
 >
 > CPU/GPU inference supports SD1.5 and imported SDXL MNN packages. Large SDXL
 > models require substantially more memory than SD1.5.

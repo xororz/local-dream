@@ -76,7 +76,7 @@ android {
         }
         debug {
             applicationIdSuffix = ".debug"
-            versionNameSuffix = "-dimensity.2"
+            versionNameSuffix = "-dimensity.3"
         }
     }
     compileOptions {
