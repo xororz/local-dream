@@ -38,6 +38,9 @@ apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp.patch" "${SD
 # and failed wherever the HTP budget is smaller (the Xperia 1 V, v73, maps ~2 GiB).
 # Cut the prelude and every block so --max-vram can stream it like FLUX.
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-qwen21-graph-cut.patch" "${SDCPP_DIR}")
+# Optional per-segment compute buffer ceiling on HTP backends (LOCALDREAM_HTP_MAX_COMPUTE_MIB, set
+# by DitEngine on v73 only). Unset, nothing changes.
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-htp-compute-limit.patch" "${SDCPP_DIR}")
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml.patch" "${SDCPP_DIR}/ggml")
 # v73 (8 Gen 2) DMA push: keep one ring entry per push when a transfer exceeds
 # the 16-bit 2d descriptor fields. Kept separate so trees that already carry

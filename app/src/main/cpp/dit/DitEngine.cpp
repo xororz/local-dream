@@ -90,6 +90,11 @@ struct dit_ctx {
   // restarts, so every later generate() fails fast with the same error instead of touching it.
   std::string htp_dev_name;
   bool htp_lost = false;
+  // Ceiling (MiB) on the compute buffer of one graph segment on the HTP backend; 0 = none. Enforced
+  // by stable-diffusion.cpp-htp-compute-limit.patch through LOCALDREAM_HTP_MAX_COMPUTE_MIB, and
+  // compute_limit_hit records that it fired during the current generation.
+  int compute_limit_mib = 0;
+  bool compute_limit_hit = false;
 };
 
 namespace {
@@ -106,6 +111,9 @@ void forward_log(enum sd_log_level_t level, const char *text, void *) {
   // loading, tiled VAE work and sampling. Its image pipeline emits these
   // messages immediately around sd->sample(), so use them to preserve the
   // stage across the otherwise phase-less callback ABI.
+  if (g_active.ctx && text && std::strstr(text, "htp_compute_limit:")) {
+    g_active.ctx->compute_limit_hit = true;  // logged by the sd.cpp compute-limit patch
+  }
   if (g_active.ctx && text) {
     if (std::strstr(text, "generating image:")) {
       g_active.sampling = true;
@@ -170,10 +178,30 @@ constexpr size_t kHtpBudgetHeadroom = 256 * kMiB;
 // weights plus this do not fit the budget, the weights must be evictable.
 constexpr size_t kDitComputeReserve = 1024 * kMiB;
 
+// v73 (8 Gen 2) loses its DSP session when a DiT graph segment needs more compute buffer than some
+// size between 807 and 908 MiB (iQOO 11S, 1024px: Krea 2 Turbo passed at 807 and failed at 908 and
+// 923; FLUX.2 klein 4B 1024 fails too, its size was not recorded). 860 MiB sits between the largest
+// passing and the smallest failing sample, so it rejects the failing runs while leaving the passing
+// one alone. It is a bracket from a few samples, not a measured edge: tune it with
+// LOCALDREAM_HTP_MAX_COMPUTE_MIB (0 disables). The figures are the "compute buffer size" MB log
+// values, which are MiB. Qwen Image 2.1 is exempt: it has no single_blocks stage and ran at 970 MiB.
+constexpr int kHtpV73ComputeLimitMiB = 860;
+
 struct HtpAutoBudget {
   std::string max_vram;   // sd.cpp --max-vram value, GiB
   bool params_disk = false;
+  int arch = 0;           // Hexagon arch (73, 75, ...) when the measurement succeeded
 };
+
+// LOCALDREAM_HTP_MAX_COMPUTE_MIB as the host process had it, read once before this engine ever sets
+// it (generate() exports the limit of the running context there).
+const char *user_htp_compute_limit() {
+  static const std::string value = [] {
+    const char *env = std::getenv("LOCALDREAM_HTP_MAX_COMPUTE_MIB");
+    return std::string(env ? env : "");
+  }();
+  return value.empty() ? nullptr : value.c_str();
+}
 
 std::string diffusion_device_name(const char *backend) {
   const std::string spec = backend ? backend : "";
@@ -197,6 +225,7 @@ bool htp_auto_budget(const dit_ctx_params *params, HtpAutoBudget *out) {
   int arch = 0;
   size_t vmem = 0;
   if (!get_vmem || !get_vmem(dev, &arch, &vmem)) return false;
+  out->arch = arch;
   if (vmem <= kHtpBudgetHeadroom) return false;
 
   const size_t budget = vmem - kHtpBudgetHeadroom;
@@ -270,6 +299,14 @@ dit_ctx *engine_create(const dit_ctx_params *params) {
   auto *ctx = new dit_ctx();
   ctx->kind = params->kind;
   ctx->htp_dev_name = diffusion_device_name(params->backend);
+  // Compute buffer ceiling: an explicit LOCALDREAM_HTP_MAX_COMPUTE_MIB wins; otherwise only below
+  // v75 and not for Qwen Image 2.1. v75+ stays unlimited.
+  if (const char *user_limit = user_htp_compute_limit()) {
+    ctx->compute_limit_mib = std::max(0, std::atoi(user_limit));
+  } else if (auto_budget.arch > 0 && auto_budget.arch < 75 &&
+             params->kind != DIT_MODEL_QWEN_IMAGE_2_1) {
+    ctx->compute_limit_mib = kHtpV73ComputeLimitMiB;
+  }
   ctx->sd = new_sd_ctx(&sd_params);
   if (!ctx->sd) {
     g_create_error = "new_sd_ctx failed";
@@ -297,6 +334,11 @@ bool engine_generate(dit_ctx *ctx, const dit_gen_params *params, dit_progress_cb
     ctx->last_error = kHtpSessionLostMsg;
     return false;
   }
+
+  // The limit is process-wide state read by stable-diffusion.cpp; generations are serialized by
+  // g_gen_mutex, so export this context's value (0 = none) for the run that follows.
+  ctx->compute_limit_hit = false;
+  setenv("LOCALDREAM_HTP_MAX_COMPUTE_MIB", std::to_string(ctx->compute_limit_mib).c_str(), 1);
 
   sd_img_gen_params_t gen;
   sd_img_gen_params_init(&gen);
@@ -404,6 +446,13 @@ bool engine_generate(dit_ctx *ctx, const dit_gen_params *params, dit_progress_cb
     if (!cancelled && htp_session_lost(ctx->htp_dev_name)) {
       ctx->htp_lost = true;
       ctx->last_error = kHtpSessionLostMsg;
+    } else if (!cancelled && ctx->compute_limit_hit) {
+      // Refused before the segment ran, so the session is intact and the next request can proceed.
+      ctx->last_error =
+          "htp_compute_limit: this resolution and prompt length need a larger compute buffer than "
+          "this device can run reliably (limit " +
+          std::to_string(ctx->compute_limit_mib) +
+          " MiB). Use a smaller resolution or a shorter prompt.";
     }
     if (images) free_sd_images(images, std::max(0, image_count));
     return false;
