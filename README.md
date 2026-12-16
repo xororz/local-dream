@@ -2,8 +2,7 @@
 
 # Local Dream <img src="./assets/icon.png" width="32" alt="Local Dream">
 
-**On-device image generation with Snapdragon and MediaTek Dimensity NPUs**
-
+**Android Stable Diffusion with Snapdragon NPU acceleration**  
 _Also supports CPU/GPU inference_
 
 <img src="./assets/demo1.jpg" alt="App Demo" width="800">
@@ -17,7 +16,7 @@ This project is **now open sourced and completely free**. Hope you enjoy it!
 If you like it, please consider [sponsor](#-support-this-project) this project.
 
 > [!NOTE]
-> Stable Diffusion support focuses on SD1.5 and SDXL. SD2.1 is no longer maintained due to poor quality and limited popularity.
+> Currently focused on SD1.5 and SDXL models. SD2.1 is no longer maintained due to poor quality and limited popularity.
 >
 > **NPU support:**
 >

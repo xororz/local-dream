@@ -75,9 +75,8 @@
     <string name="got_it">알겠습니다!</string>
     <string name="yes">예</string>
     <string name="about_app">참고</string>
-    <string name="dimensity_intro">이 버전은 일부 MediaTek Dimensity 기기의 NPU에서 오프라인으로 텍스트를 이미지로 변환합니다.\n\nDiT 탭에는 기기의 칩과 Neuron 런타임에 맞는 모델만 표시됩니다.\n\nRealSkin 1MP와 Harem 1.6 1MP는 생성 화면의 고급 설정에서 해상도를 변경할 수 있습니다. 이전 MiaoMiao Anima는 768×1024로 고정됩니다.\n\n처음 사용할 때 ModelScope에서 모델을 다운로드하세요. Wi-Fi 연결과 모델당 5 GB 이상의 여유 공간을 권장합니다.\n\n원본 프로젝트\nhttps://github.com/xororz/local-dream</string>
     <string name="dimensity_download_hint">ModelScope에서 %s 모델을 다운로드할까요? Wi-Fi에 연결하고 5 GB 이상의 여유 공간을 확보하세요. 다운로드 중에는 앱을 종료하지 마세요.</string>
-    <string name="must_read">이 앱은 CPU/GPU와 일부 Qualcomm NPU에서 Stable Diffusion 이미지 생성을 실행할 수 있습니다.\n\nSD1.5 모델은 Hexagon V68 아키텍처 이상의 Snapdragon NPU에서 지원됩니다.\n\nSDXL 모델은 Snapdragon 8 Gen 3 이상 기기에서 지원됩니다.\n\n사용 중인 칩이 위 범위에 해당하지 않으면 CPU/GPU에서만 실행할 수 있습니다.\n\n이 프로젝트는 https://github.com/xororz/local-dream 에서 오픈소스로 공개되어 있으며, 소스 코드를 확인하거나 이슈를 제출할 수 있습니다.\n\n문서: https://ld.chino.icu</string>
+    <string name="must_read">이 앱은 CPU/GPU와 일부 Qualcomm NPU에서 Stable Diffusion 이미지 생성을 실행할 수 있습니다.\n\nSD1.5 모델은 Hexagon V68 아키텍처 이상의 Snapdragon NPU에서 지원됩니다.\n\nSDXL 모델은 Snapdragon 8 Gen 3 이상 기기에서 지원됩니다.\n\n일부 MediaTek Dimensity NPU는 Anima 모델도 지원합니다. DiT 탭에는 칩과 Neuron 런타임에 맞는 모델이 표시됩니다. RealSkin 1MP와 Harem 1.6 1MP는 고급 설정에서 해상도를 변경할 수 있습니다. 이전 MiaoMiao Anima는 768×1024로 고정됩니다.\n\n사용 중인 칩이 위 범위에 해당하지 않으면 CPU/GPU에서만 실행할 수 있습니다.\n\n이 프로젝트는 https://github.com/xororz/local-dream 에서 오픈소스로 공개되어 있으며, 소스 코드를 확인하거나 이슈를 제출할 수 있습니다.\n\n문서: https://ld.chino.icu</string>
     <string name="help">도움말</string>
     <string name="more_options">더보기</string>
 

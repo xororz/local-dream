@@ -23,9 +23,6 @@ object Dimensity {
         JSONObject(it.readText())
     }
 
-    fun showIntro(context: Context): Boolean =
-        chip() != null && File(context.applicationInfo.nativeLibraryDir, "libanima.so").isFile
-
     private fun chip(): String? {
         if (Build.VERSION.SDK_INT < 31) return null
         return Regex("mt[0-9]{4}").find("${Build.SOC_MODEL} ${Build.HARDWARE}".lowercase())?.value

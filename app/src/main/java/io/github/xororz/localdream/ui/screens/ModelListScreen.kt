@@ -311,8 +311,7 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
 
     var showHelpDialog by remember { mutableStateOf(false) }
 
-    val dimensityIntro = remember { Dimensity.showIntro(context) }
-    val introKey = if (dimensityIntro) "first_dimensity_intro" else "is_first_launch"
+    val introKey = "first_launch_with_anima_support"
     val isFirstLaunch = remember {
         context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
             .getBoolean(introKey, true)
@@ -450,7 +449,7 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                         .verticalScroll(rememberScrollState())
                         .padding(vertical = 8.dp),
                 ) {
-                    val mustReadText = stringResource(if (dimensityIntro) R.string.dimensity_intro else R.string.must_read)
+                    val mustReadText = stringResource(R.string.must_read)
                     val linkColor = MaterialTheme.colorScheme.primary
 
                     val annotatedString = buildAnnotatedString {
