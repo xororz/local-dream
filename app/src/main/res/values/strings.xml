@@ -452,6 +452,14 @@
     <string name="qwen_image_2_1_turbo_description">FP8 DiT with Qwen3-VL-8B, 8 steps.</string>
     <string name="krea_2_turbo_description">12B DiT, 8 steps.</string>
     <string name="anima_turbo_description">2B anime DiT with Qwen3 0.6B, 8 steps. Non-commercial license.</string>
+    <string name="add_custom_dit_model">Add DiT Model</string>
+    <string name="custom_dit_model_hint">Pick the DiT weights (.safetensors or .gguf) and the files that go with them. Text encoder, VAE and tokenizer can be left empty when a model of the same type is already installed; they are reused from it.</string>
+    <string name="custom_dit_model_type">Model type</string>
+    <string name="custom_dit_weights">DiT weights</string>
+    <string name="custom_dit_convrot">ConvRot INT4 weights (Snapdragon 8 Gen 2/3)</string>
+    <string name="custom_dit_reuse_from">Reusing from %s</string>
+    <string name="custom_dit_file_required">Required</string>
+    <string name="custom_dit_copying">Copying model files…</string>
     <string name="flux_edit">Edit</string>
     <string name="flux_base_image">Base</string>
     <string name="flux_reference_images">Reference</string>
