@@ -41,6 +41,10 @@ apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-qwen21-graph
 # Optional per-segment compute buffer ceiling on HTP backends (LOCALDREAM_HTP_MAX_COMPUTE_MIB, set
 # by DitEngine on v73 only). Unset, nothing changes.
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-htp-compute-limit.patch" "${SDCPP_DIR}")
+# Anima rope without GGML_OP_REPEAT: apply_rope() grew a size-1 first dimension to 2 and multiplied
+# 2-float rows, which the HTP kernels run element by element (~60% of DiT time on v73). The rope is
+# now x*C + swap_halves(x)*S on d_head-long rows, from tables built on the host.
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/stable-diffusion.cpp-anima-rope-table.patch" "${SDCPP_DIR}")
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml.patch" "${SDCPP_DIR}/ggml")
 # v73 (8 Gen 2) DMA push: keep one ring entry per push when a transfer exceeds
 # the 16-bit 2d descriptor fields. Kept separate so trees that already carry
@@ -59,6 +63,9 @@ apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-v73-vmem-measure.patch" "${S
 # caller instead of GGML_ABORT, so the host process survives (and DitEngine can say why). v75+ keeps
 # the upstream abort. Must come after ggml-v73-vmem-measure.patch, whose proc-address hook it extends.
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-soft-fail.patch" "${SDCPP_DIR}/ggml")
+# HTP concat along dim 0 (3-D and up) copied one element at a time; copy it row by row. Used by the
+# Anima rope table above.
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-concat-rows.patch" "${SDCPP_DIR}/ggml")
 
 set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
