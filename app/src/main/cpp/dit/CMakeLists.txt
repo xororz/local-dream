@@ -66,6 +66,9 @@ apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-soft-fail.patch" "${
 # HTP concat along dim 0 (3-D and up) copied one element at a time; copy it row by row. Used by the
 # Anima rope table above.
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-concat-rows.patch" "${SDCPP_DIR}/ggml")
+# RMS_NORM_MUL_SILU (Wan VAE) on v73: its 2d DMA needs a plane-sized stride that the 16-bit descriptor
+# cannot hold, so every transfer took the DSP's row-by-row cpu copy. Queue one 1d descriptor per row.
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-rmsnorm-silu-dma.patch" "${SDCPP_DIR}/ggml")
 
 set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
