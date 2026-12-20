@@ -80,6 +80,7 @@ val chipsetModelSuffixes = mapOf(
     "SM8550P" to "8gen2",
     "QCS8550" to "8gen2",
     "QCM8550" to "8gen2",
+    "SM8635" to "8gen2",
     "SM8650" to "8gen2",
     "SM8650P" to "8gen2",
     "SM8750" to "8gen2",
@@ -687,6 +688,11 @@ class ModelRepository private constructor(private val context: Context) {
                 add(createIllustriousV16Dmd2Model())
                 add(createCyberRealisticV10Model())
                 add(createCyberRealisticV10Dmd2Model())
+            } else if (isSdxlV73Soc(getDeviceSoc())) {
+                add(createAnimagineXl31V73Model())
+                add(createIntoRealismUltraV12V73Model())
+                add(createMopMixLomoXlDmdV73Model())
+                add(createMopMixSplashedMixDmdV73Model())
             }
             add(createAnythingV5Model())
             add(createAnythingV5ModelCPU())
@@ -872,6 +878,122 @@ class ModelRepository private constructor(private val context: Context) {
     }
 
     private fun isSdxlCapableSoc(soc: String): Boolean = soc in setOf("SM8750", "SM8750P", "SM8850", "SM8850P", "SM8845", "SM8950", "SM8975", "SM8650", "CQ8725S")
+
+    // Hexagon v73 SoCs (Snapdragon 8s Gen 4, 8s Gen 3, 8 Gen 2): cannot load
+    // xororz/sdxl-qnn's v75 (8gen3) binaries (fails with QNN error 0x138d), so
+    // they use QNN 2.51 Hexagon v73 (8sgen3) SDXL packages instead.
+    private fun isSdxlV73Soc(soc: String): Boolean = soc in setOf(
+        "SM8735",
+        "SM8635",
+        "SM8550",
+        "SM8550P",
+        "QCS8550",
+        "QCM8550",
+    )
+
+    private fun createAnimagineXl31V73Model(): Model {
+        val id = "animagine_xl_3_1_v73"
+        val fileUri = "Mr-J-369/SDXL-Qualcomm-8sGEN3/resolve/main/animagine-xl-3.1_qnn2.51_8sgen3.zip"
+        val isDownloaded = Model.isModelDownloaded(context, id, false)
+
+        return Model(
+            id = id,
+            name = "Animagine XL 3.1 (v73)",
+            description = context.getString(R.string.anythingv5_description),
+            baseUrl = baseUrl,
+            fileUri = fileUri,
+            generationSize = 1024,
+            approximateSize = "3.3GB",
+            isDownloaded = isDownloaded,
+            codeDefaults = ModelConfig(
+                prompt = "1girl, solo, blue twintails, very long hair, bangs, blue eyes, masterpiece, best quality,",
+                negativePrompt = "lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality, normal quality, jpeg artifacts, signature, watermark, username, blurry,",
+                steps = 20f,
+                cfg = 7f,
+                scheduler = "euler_a",
+            ),
+            runOnCpu = false,
+            isSdxl = true,
+        )
+    }
+
+    private fun createIntoRealismUltraV12V73Model(): Model {
+        val id = "intorealism_ultra_v12_v73"
+        val fileUri = "Mr-J-369/SDXL-Qualcomm-8sGEN3/resolve/main/intorealismUltra_v12_qnn2.51_8sgen3.zip"
+        val isDownloaded = Model.isModelDownloaded(context, id, false)
+
+        return Model(
+            id = id,
+            name = "IntoRealism Ultra v12 (v73)",
+            description = context.getString(R.string.cyberrealistic_description),
+            baseUrl = baseUrl,
+            fileUri = fileUri,
+            generationSize = 1024,
+            approximateSize = "3.5GB",
+            isDownloaded = isDownloaded,
+            codeDefaults = ModelConfig(
+                prompt = "masterpiece, best quality, a majestic cat sitting on a windowsill at sunset,",
+                negativePrompt = "lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality, normal quality, jpeg artifacts, signature, watermark, username, blurry,",
+                steps = 20f,
+                cfg = 7f,
+                scheduler = "dpm_karras",
+            ),
+            runOnCpu = false,
+            isSdxl = true,
+        )
+    }
+
+    private fun createMopMixLomoXlDmdV73Model(): Model {
+        val id = "mopmix_lomoxl_v10_dmd_v73"
+        val fileUri = "Mr-J-369/SDXL-Qualcomm-8sGEN3/resolve/main/mopMix-LomoXL_V10_DMD_qnn2.51_8sgen3.zip"
+        val isDownloaded = Model.isModelDownloaded(context, id, false)
+
+        return Model(
+            id = id,
+            name = "mopMix LomoXL v10 DMD (v73)",
+            description = context.getString(R.string.dmd2_description),
+            baseUrl = baseUrl,
+            fileUri = fileUri,
+            generationSize = 1024,
+            approximateSize = "3.5GB",
+            isDownloaded = isDownloaded,
+            codeDefaults = ModelConfig(
+                prompt = "masterpiece, best quality, a majestic cat sitting on a windowsill at sunset,",
+                negativePrompt = "",
+                steps = 4f,
+                cfg = 1f,
+                scheduler = "lcm",
+            ),
+            runOnCpu = false,
+            isSdxl = true,
+        )
+    }
+
+    private fun createMopMixSplashedMixDmdV73Model(): Model {
+        val id = "mopmix_splashedmix_v10_dmd_v73"
+        val fileUri = "Mr-J-369/SDXL-Qualcomm-8sGEN3/resolve/main/mopMix-SplashedMix_V10_DMD_qnn2.51_8sgen3.zip"
+        val isDownloaded = Model.isModelDownloaded(context, id, false)
+
+        return Model(
+            id = id,
+            name = "mopMix SplashedMix v10 DMD (v73)",
+            description = context.getString(R.string.dmd2_description),
+            baseUrl = baseUrl,
+            fileUri = fileUri,
+            generationSize = 1024,
+            approximateSize = "3.5GB",
+            isDownloaded = isDownloaded,
+            codeDefaults = ModelConfig(
+                prompt = "masterpiece, best quality, 1girl, solo, colorful watercolor splash, vibrant lighting,",
+                negativePrompt = "",
+                steps = 4f,
+                cfg = 1f,
+                scheduler = "lcm",
+            ),
+            runOnCpu = false,
+            isSdxl = true,
+        )
+    }
 
     private fun createCyberRealisticV10Model(): Model {
         val id = "cyber_realistic_v10"
@@ -1230,6 +1352,9 @@ class ModelRepository private constructor(private val context: Context) {
             // SDXL (NPU)
             "illustrious_v16", "illustrious_v16_dmd2",
             "cyber_realistic_v10", "cyber_realistic_v10_dmd2",
+            // SDXL (NPU v73)
+            "animagine_xl_3_1_v73", "intorealism_ultra_v12_v73",
+            "mopmix_lomoxl_v10_dmd_v73", "mopmix_splashedmix_v10_dmd_v73",
             // SD 1.5 NPU
             "anythingv5", "qteamix", "cuteyukimix", "absolutereality", "chilloutmix",
             // SD 1.5 CPU
