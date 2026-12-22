@@ -1124,8 +1124,11 @@ inline GenerationResult Pipeline::generate(
         } else {
           xt::xarray<float> noise_pred_batch =
               xt::adapt(unet_out_latents, shape_batch2);
-          xt::xarray<float> uncond = xt::view(noise_pred_batch, 0);
-          xt::xarray<float> txt = xt::view(noise_pred_batch, 1);
+          // xt::range keeps the batch axis: {1, C, H, W}. A bare index
+          // would drop it and hand a 3-D noise_pred to scheduler->step().
+          xt::xarray<float> uncond =
+              xt::view(noise_pred_batch, xt::range(0, 1));
+          xt::xarray<float> txt = xt::view(noise_pred_batch, xt::range(1, 2));
           noise_pred = xt::eval(uncond + req.cfg * (txt - uncond));
         }
       }
