@@ -452,6 +452,8 @@
     <string name="qwen_image_2_1_turbo_description">FP8 DiT with Qwen3-VL-8B, 8 steps.</string>
     <string name="krea_2_turbo_description">12B DiT, 8 steps.</string>
     <string name="anima_turbo_description">2B anime DiT with Qwen3 0.6B, 8 steps. Non-commercial license.</string>
+    <string name="anima_turbo_gptaq_description">Higher quality. INT4 (GPTAQ) 2B anime DiT with Qwen3 0.6B, 8 steps. Non-commercial license.</string>
+    <string name="anima_turbo_gptq_description">Stable. INT4 (GPTQ) 2B anime DiT with Qwen3 0.6B, 8 steps. Non-commercial license.</string>
     <string name="add_custom_dit_model">Add DiT Model</string>
     <string name="custom_dit_model_hint">Pick the DiT weights (.safetensors or .gguf) and the files that go with them. Text encoder, VAE and tokenizer can be left empty when a model of the same type is already installed; they are reused from it.</string>
     <string name="custom_dit_model_type">Model type</string>

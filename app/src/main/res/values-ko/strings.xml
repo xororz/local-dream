@@ -442,6 +442,8 @@
     <string name="qwen_image_2_1_turbo_description">FP8 DiT + Qwen3-VL-8B, 8 스텝.</string>
     <string name="krea_2_turbo_description">12B DiT, 8 스텝.</string>
     <string name="anima_turbo_description">2B 애니메이션 DiT + Qwen3 0.6B, 8 스텝. 비상업적 라이선스.</string>
+    <string name="anima_turbo_gptaq_description">품질 우선. INT4 (GPTAQ) 2B 애니메이션 DiT + Qwen3 0.6B, 8 스텝. 비상업적 라이선스.</string>
+    <string name="anima_turbo_gptq_description">안정적. INT4 (GPTQ) 2B 애니메이션 DiT + Qwen3 0.6B, 8 스텝. 비상업적 라이선스.</string>
     <string name="add_custom_dit_model">DiT 모델 추가</string>
     <string name="custom_dit_model_hint">DiT 가중치(.safetensors 또는 .gguf)와 함께 쓸 파일을 선택하세요. 같은 종류의 모델이 설치되어 있으면 텍스트 인코더, VAE, 토크나이저는 비워 두면 그 모델의 파일을 재사용합니다.</string>
     <string name="custom_dit_model_type">모델 종류</string>
