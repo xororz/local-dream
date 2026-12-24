@@ -10,6 +10,7 @@ import io.github.xororz.localdream.R
 import io.github.xororz.localdream.remote.RemoteApiClient
 import io.github.xororz.localdream.remote.RemoteCatalog
 import io.github.xororz.localdream.remote.RemoteProtocol
+import io.github.xororz.localdream.utils.LocalNetworkPermission
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -25,6 +26,7 @@ data class RemoteConnection(
 sealed class RemoteConnectResult {
     data class Success(val deviceName: String) : RemoteConnectResult()
     data object Unreachable : RemoteConnectResult()
+    data object PermissionRequired : RemoteConnectResult()
 }
 
 /**
@@ -55,6 +57,12 @@ class RemoteRepository private constructor(private val context: Context) {
     var refreshing by mutableStateOf(false)
         private set
 
+    // True when the saved link could not be refreshed because Android 17's
+    // local network permission is missing; the UI shows an actionable message
+    // instead of the generic "host unreachable" banner.
+    var permissionRequired by mutableStateOf(false)
+        private set
+
     private var resolutionsById: Map<String, List<Resolution>> = emptyMap()
 
     // Upscalers installed on the host: id -> weight-file path on the HOST's
@@ -70,7 +78,9 @@ class RemoteRepository private constructor(private val context: Context) {
     val isActive: Boolean get() = connection != null
 
     fun client(): RemoteApiClient? = connection?.let {
-        RemoteApiClient(it.host, it.port)
+        RemoteApiClient(it.host, it.port) {
+            LocalNetworkPermission.isGranted(context)
+        }
     }
 
     fun resolutionsFor(modelId: String): List<Resolution> = resolutionsById[modelId].orEmpty()
@@ -117,8 +127,15 @@ class RemoteRepository private constructor(private val context: Context) {
         val port = hostInput.substringAfter(':', "").toIntOrNull()
             ?: RemoteProtocol.CONTROL_PORT
         if (host.isEmpty()) return RemoteConnectResult.Unreachable
+        if (!LocalNetworkPermission.isGranted(context)) {
+            permissionRequired = true
+            return RemoteConnectResult.PermissionRequired
+        }
+        permissionRequired = false
 
-        val client = RemoteApiClient(host, port)
+        val client = RemoteApiClient(host, port) {
+            LocalNetworkPermission.isGranted(context)
+        }
         val info = client.fetchInfo() ?: return RemoteConnectResult.Unreachable
         val catalog = client.fetchCatalog() ?: return RemoteConnectResult.Unreachable
 
@@ -136,7 +153,13 @@ class RemoteRepository private constructor(private val context: Context) {
 
     /** Re-fetches the catalog from the saved host. */
     suspend fun refresh(): Boolean {
+        if (connection == null) return false
+        if (!LocalNetworkPermission.isGranted(context)) {
+            markPermissionRequired()
+            return false
+        }
         val client = client() ?: return false
+        permissionRequired = false
         refreshing = true
         try {
             val catalog = client.fetchCatalog()
@@ -152,6 +175,12 @@ class RemoteRepository private constructor(private val context: Context) {
         }
     }
 
+    /** Records that a LAN operation was skipped because permission is missing. */
+    fun markPermissionRequired() {
+        permissionRequired = true
+        online = false
+    }
+
     /** Drops the saved link and returns the list screens to local mode. */
     fun disconnect() {
         connection = null
@@ -159,6 +188,7 @@ class RemoteRepository private constructor(private val context: Context) {
         resolutionsById = emptyMap()
         upscalerPaths = emptyMap()
         online = false
+        permissionRequired = false
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
             remove(KEY_HOST)
             remove(KEY_PORT)
@@ -173,6 +203,7 @@ class RemoteRepository private constructor(private val context: Context) {
      * asked to serve something else.
      */
     fun stopHostBackendAsync(modelId: String) {
+        if (!LocalNetworkPermission.isGranted(context)) return
         val client = client() ?: return
         backgroundScope.launch { client.stopBackend(modelId) }
     }

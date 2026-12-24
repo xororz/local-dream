@@ -40,8 +40,15 @@ import io.github.xororz.localdream.ui.theme.sharedAxisXPopEnter
 import io.github.xororz.localdream.ui.theme.sharedAxisXPopExit
 import io.github.xororz.localdream.ui.theme.sharedAxisXPredictivePopEnter
 import io.github.xororz.localdream.ui.theme.sharedAxisXPredictivePopExit
+import io.github.xororz.localdream.utils.LocalNetworkPermissionRequest
 
 class MainActivity : ComponentActivity() {
+    private val requestLocalNetworkPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { isGranted: Boolean ->
+        LocalNetworkPermissionRequest.onPermissionResult(isGranted)
+    }
+
     private val requestStoragePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { isGranted: Boolean ->
@@ -126,6 +133,9 @@ class MainActivity : ComponentActivity() {
 
         checkStoragePermission()
         checkNotificationPermission()
+        LocalNetworkPermissionRequest.attach { permission ->
+            requestLocalNetworkPermissionLauncher.launch(permission)
+        }
 
         val app = application as LocalDreamApplication
 
@@ -157,6 +167,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onDestroy() {
+        LocalNetworkPermissionRequest.detach()
+        super.onDestroy()
     }
 }
 

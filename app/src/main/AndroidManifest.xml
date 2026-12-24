@@ -18,6 +18,10 @@
     <uses-permission android:name="android.permission.EXECUTE_PRIVATE_BINARY" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Android 17 (API 37) Local Network Protections gate LAN sockets behind
+         this runtime permission. Requested from MainActivity before host mode
+         or a controller connection starts. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
 
     <!-- Snapdragon 8 Elite Gen 6 (SM8975, HTP v85) runs NPU jobs through a
          scheduler that turns the backend away ("remote work start failed

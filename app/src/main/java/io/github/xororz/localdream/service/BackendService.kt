@@ -11,6 +11,7 @@ import io.github.xororz.localdream.data.DitEngine
 import io.github.xororz.localdream.data.DitResolution
 import io.github.xororz.localdream.data.Model
 import io.github.xororz.localdream.data.ModelStorage
+import io.github.xororz.localdream.utils.LocalNetworkPermission
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.Executors
@@ -231,9 +232,13 @@ class BackendService : Service() {
         // persisted flag: a crash can never leave a stale "expose the port"
         // bit behind, and a config-equality check below forces a restart when
         // the bind address requirement changes.
-        val listenOnAll = getSharedPreferences("app_prefs", MODE_PRIVATE)
+        val listenOnAllRequested = getSharedPreferences("app_prefs", MODE_PRIVATE)
             .getBoolean("listen_on_all_addresses", false) ||
             RemoteHostService.isRunning.value
+        val listenOnAll = listenOnAllRequested && LocalNetworkPermission.isGranted(this)
+        if (listenOnAllRequested && !listenOnAll) {
+            Log.w(TAG, "LAN listen requested without permission; binding localhost only")
+        }
         return BackendConfig(modelId, backendType, width, height, listenOnAll)
     }
 

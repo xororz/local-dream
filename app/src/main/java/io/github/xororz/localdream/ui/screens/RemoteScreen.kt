@@ -37,6 +37,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -71,6 +72,8 @@ import io.github.xororz.localdream.navigation.popBackStackIfResumed
 import io.github.xororz.localdream.remote.RemoteProtocol
 import io.github.xororz.localdream.service.BackendService
 import io.github.xororz.localdream.service.RemoteHostService
+import io.github.xororz.localdream.utils.LocalNetworkPermission
+import io.github.xororz.localdream.utils.LocalNetworkPermissionRequest
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -90,10 +93,13 @@ fun RemoteScreen(navController: NavController, modifier: Modifier = Modifier) {
 
     val msgConnectedTo = stringResource(R.string.remote_connected_to)
     val msgUnreachable = stringResource(R.string.remote_connect_failed_unreachable)
+    val msgLocalNetworkPermission = stringResource(R.string.remote_local_network_permission_required)
+    val msgOpenSettings = stringResource(R.string.open_settings)
 
     var hostInput by remember { mutableStateOf("") }
     var connecting by remember { mutableStateOf(false) }
     var connectError by remember { mutableStateOf<String?>(null) }
+    var lanPermissionError by remember { mutableStateOf<String?>(null) }
 
     // Pure-black overlay for OLED screens: keeps the device awake (so the
     // control server and backend stay at full performance) while every pixel
@@ -150,6 +156,41 @@ fun RemoteScreen(navController: NavController, modifier: Modifier = Modifier) {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(24.dp),
         ) {
+            lanPermissionError?.let { message ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                    ),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = message,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(
+                                onClick = {
+                                    context.startActivity(
+                                        LocalNetworkPermission.settingsIntent(context),
+                                    )
+                                },
+                            ) {
+                                Text(msgOpenSettings)
+                            }
+                            TextButton(onClick = { lanPermissionError = null }) {
+                                Text(stringResource(R.string.close))
+                            }
+                        }
+                    }
+                }
+            }
             // === Host mode (this device runs the models) ===
             Column {
                 SectionHeader(
@@ -220,7 +261,18 @@ fun RemoteScreen(navController: NavController, modifier: Modifier = Modifier) {
                             }
                         } else {
                             Button(
-                                onClick = { RemoteHostService.start(context) },
+                                onClick = {
+                                    lanPermissionError = null
+                                    LocalNetworkPermissionRequest.request(context) { granted ->
+                                        if (granted) {
+                                            if (!RemoteHostService.start(context)) {
+                                                lanPermissionError = msgLocalNetworkPermission
+                                            }
+                                        } else {
+                                            lanPermissionError = msgLocalNetworkPermission
+                                        }
+                                    }
+                                },
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Text(stringResource(R.string.remote_host_start))
@@ -274,7 +326,17 @@ fun RemoteScreen(navController: NavController, modifier: Modifier = Modifier) {
                             ) {
                                 OutlinedButton(
                                     onClick = {
-                                        scope.launch { remoteRepository.refresh() }
+                                        lanPermissionError = null
+                                        LocalNetworkPermissionRequest.request(
+                                            context,
+                                        ) { granted ->
+                                            if (granted) {
+                                                scope.launch { remoteRepository.refresh() }
+                                            } else {
+                                                remoteRepository.markPermissionRequired()
+                                                lanPermissionError = msgLocalNetworkPermission
+                                            }
+                                        }
                                     },
                                     enabled = !remoteRepository.refreshing,
                                     modifier = Modifier.weight(1f),
@@ -309,22 +371,38 @@ fun RemoteScreen(navController: NavController, modifier: Modifier = Modifier) {
                             Button(
                                 onClick = {
                                     connectError = null
+                                    lanPermissionError = null
                                     connecting = true
-                                    scope.launch {
-                                        val result = remoteRepository.connect(hostInput.trim())
-                                        connecting = false
-                                        when (result) {
-                                            is RemoteConnectResult.Success -> {
-                                                Toast.makeText(
-                                                    context,
-                                                    msgConnectedTo.format(result.deviceName),
-                                                    Toast.LENGTH_SHORT,
-                                                ).show()
-                                                navController.popBackStackIfResumed()
-                                            }
+                                    LocalNetworkPermissionRequest.request(
+                                        context,
+                                    ) { granted ->
+                                        if (!granted) {
+                                            connecting = false
+                                            lanPermissionError = msgLocalNetworkPermission
+                                        } else {
+                                            scope.launch {
+                                                val result = remoteRepository.connect(hostInput.trim())
+                                                connecting = false
+                                                when (result) {
+                                                    is RemoteConnectResult.Success -> {
+                                                        Toast.makeText(
+                                                            context,
+                                                            msgConnectedTo.format(result.deviceName),
+                                                            Toast.LENGTH_SHORT,
+                                                        ).show()
+                                                        navController.popBackStackIfResumed()
+                                                    }
 
-                                            is RemoteConnectResult.Unreachable ->
-                                                connectError = msgUnreachable
+                                                    is RemoteConnectResult.Unreachable ->
+                                                        connectError = msgUnreachable
+
+                                                    is RemoteConnectResult.PermissionRequired -> {
+                                                        connectError = msgLocalNetworkPermission
+                                                        lanPermissionError =
+                                                            msgLocalNetworkPermission
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 },

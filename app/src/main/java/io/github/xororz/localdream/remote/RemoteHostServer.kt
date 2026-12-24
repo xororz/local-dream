@@ -32,6 +32,7 @@ import org.json.JSONObject
 class RemoteHostServer(
     private val port: Int,
     private val handler: Handler,
+    private val canListen: () -> Boolean = { true },
 ) {
     interface Handler {
         fun info(): JSONObject
@@ -53,6 +54,10 @@ class RemoteHostServer(
 
     @Throws(IOException::class)
     fun start() {
+        if (!canListen()) {
+            Log.w(TAG, "local network permission not granted; refusing to bind $port")
+            throw IOException("Local network permission not granted")
+        }
         val socket = ServerSocket(port)
         serverSocket = socket
         running = true

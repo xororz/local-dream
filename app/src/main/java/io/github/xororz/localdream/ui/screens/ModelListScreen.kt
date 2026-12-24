@@ -79,6 +79,9 @@ import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
 import androidx.documentfile.provider.DocumentFile
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavController
 import io.github.xororz.localdream.R
 import io.github.xororz.localdream.data.*
@@ -92,6 +95,8 @@ import io.github.xororz.localdream.ui.theme.LocalThemeController
 import io.github.xororz.localdream.ui.theme.Motion
 import io.github.xororz.localdream.ui.theme.ThemePreset
 import io.github.xororz.localdream.ui.theme.scheme
+import io.github.xororz.localdream.utils.LocalNetworkPermission
+import io.github.xororz.localdream.utils.LocalNetworkPermissionRequest
 import io.github.xororz.localdream.utils.LogCapture
 import io.github.xororz.localdream.utils.TempCleaner
 import java.io.BufferedOutputStream
@@ -265,6 +270,8 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
     val msgRenameSuccess = stringResource(R.string.rename_success)
     val msgRenameFailed = stringResource(R.string.rename_failed)
     val msgRemoteOffline = stringResource(R.string.remote_banner_offline)
+    val msgLocalNetworkPermission = stringResource(R.string.remote_local_network_permission_required)
+    val msgOpenSettings = stringResource(R.string.open_settings)
 
     var downloadingModel by remember { mutableStateOf<Model?>(null) }
     var currentProgress by remember { mutableStateOf<DownloadProgress?>(null) }
@@ -384,8 +391,27 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
         // failure the offline banner offers a retry.
         remoteRepository.restore()
         if (remoteRepository.isActive) {
-            remoteRepository.refresh()
+            if (LocalNetworkPermission.isGranted(context)) {
+                remoteRepository.refresh()
+            } else {
+                remoteRepository.markPermissionRequired()
+            }
         }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME &&
+                remoteRepository.isActive &&
+                remoteRepository.permissionRequired &&
+                LocalNetworkPermission.isGranted(context)
+            ) {
+                scope.launch { remoteRepository.refresh() }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val listedModels = if (remoteActive) remoteRepository.models else modelRepository.models
@@ -1052,8 +1078,20 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                 RemoteModeBanner(
                     deviceName = remoteRepository.connection?.deviceName ?: "",
                     online = remoteRepository.online,
+                    permissionRequired = remoteRepository.permissionRequired,
                     refreshing = remoteRepository.refreshing,
-                    onRefresh = { scope.launch { remoteRepository.refresh() } },
+                    onRefresh = {
+                        LocalNetworkPermissionRequest.request(context) { granted ->
+                            if (granted) {
+                                scope.launch { remoteRepository.refresh() }
+                            } else {
+                                remoteRepository.markPermissionRequired()
+                            }
+                        }
+                    },
+                    onOpenSettings = {
+                        context.startActivity(LocalNetworkPermission.settingsIntent(context))
+                    },
                     onDisconnect = { remoteRepository.disconnect() },
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                 )
@@ -1877,10 +1915,40 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                                     title = stringResource(R.string.listen_on_all_addresses),
                                     description = stringResource(R.string.listen_on_all_addresses_hint),
                                     checked = listenOnAllAddresses,
-                                    onCheckedChange = {
-                                        listenOnAllAddresses = it
-                                        preferences.edit {
-                                            putBoolean("listen_on_all_addresses", it)
+                                    onCheckedChange = { checked ->
+                                        fun applyListenOnAll(enabled: Boolean) {
+                                            listenOnAllAddresses = enabled
+                                            preferences.edit {
+                                                putBoolean("listen_on_all_addresses", enabled)
+                                            }
+                                        }
+                                        if (checked && !LocalNetworkPermission.isGranted(context)) {
+                                            LocalNetworkPermissionRequest.request(
+                                                context,
+                                            ) { granted ->
+                                                if (granted) {
+                                                    applyListenOnAll(true)
+                                                } else {
+                                                    scope.launch {
+                                                        val result =
+                                                            snackbarHostState.showSnackbar(
+                                                                message = msgLocalNetworkPermission,
+                                                                actionLabel = msgOpenSettings,
+                                                                withDismissAction = true,
+                                                            )
+                                                        if (result ==
+                                                            SnackbarResult.ActionPerformed
+                                                        ) {
+                                                            context.startActivity(
+                                                                LocalNetworkPermission
+                                                                    .settingsIntent(context),
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            applyListenOnAll(checked)
                                         }
                                     },
                                 )
@@ -2048,8 +2116,10 @@ internal fun formatBytes(bytes: Long): String = when {
 private fun RemoteModeBanner(
     deviceName: String,
     online: Boolean,
+    permissionRequired: Boolean,
     refreshing: Boolean,
     onRefresh: () -> Unit,
+    onOpenSettings: () -> Unit,
     onDisconnect: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -2091,15 +2161,26 @@ private fun RemoteModeBanner(
                     },
                 )
                 if (!online) {
+                    val remoteMessage = if (permissionRequired) {
+                        stringResource(R.string.remote_local_network_permission_required)
+                    } else {
+                        stringResource(R.string.remote_banner_offline)
+                    }
                     Text(
-                        text = stringResource(R.string.remote_banner_offline),
+                        text = remoteMessage,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onErrorContainer,
                     )
                 }
             }
-            TextButton(onClick = onRefresh, enabled = !refreshing) {
-                Text(stringResource(R.string.remote_refresh_models_short))
+            if (permissionRequired) {
+                TextButton(onClick = onOpenSettings) {
+                    Text(stringResource(R.string.open_settings))
+                }
+            } else {
+                TextButton(onClick = onRefresh, enabled = !refreshing) {
+                    Text(stringResource(R.string.remote_refresh_models_short))
+                }
             }
             TextButton(onClick = onDisconnect) {
                 Text(stringResource(R.string.remote_disconnect))

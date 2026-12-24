@@ -10,11 +10,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import io.github.xororz.localdream.data.TagAutocompleteRepository
 import io.github.xororz.localdream.data.TagSuggestion
+import io.github.xororz.localdream.service.BackgroundGenerationService
 import io.github.xororz.localdream.ui.components.PromptTagTextField
+import io.github.xororz.localdream.utils.LocalNetworkPermission
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -231,9 +234,15 @@ internal fun PromptTokenCountEffect(
     backendReady: Boolean,
     backendHost: String,
 ) {
+    val context = LocalContext.current
     LaunchedEffect(controller.text, backendReady, backendHost) {
         if (!backendReady) return@LaunchedEffect
         delay(400)
+        if (backendHost != BackgroundGenerationService.LOCAL_BACKEND_HOST &&
+            !LocalNetworkPermission.isGranted(context)
+        ) {
+            return@LaunchedEffect
+        }
         val result = tokenizePromptRequest(controller.text, backendHost) ?: return@LaunchedEffect
         controller.tokenCount = result.count
         controller.tokenMax = result.maxLength

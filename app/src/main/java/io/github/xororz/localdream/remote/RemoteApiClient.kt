@@ -20,6 +20,7 @@ import org.json.JSONObject
 class RemoteApiClient(
     val host: String,
     val port: Int = RemoteProtocol.CONTROL_PORT,
+    private val localNetworkAllowed: () -> Boolean = { true },
 ) {
     private val baseUrl = "http://$host:$port"
 
@@ -35,18 +36,21 @@ class RemoteApiClient(
     }
 
     suspend fun fetchInfo(): RemoteHostInfo? = withContext(Dispatchers.IO) {
+        if (!localNetworkAllowed()) return@withContext null
         runCatching {
             get(RemoteProtocol.PATH_INFO)?.let { RemoteHostInfo.fromJson(it) }
         }.getOrNull()
     }
 
     suspend fun fetchCatalog(): RemoteCatalog? = withContext(Dispatchers.IO) {
+        if (!localNetworkAllowed()) return@withContext null
         runCatching {
             get(RemoteProtocol.PATH_MODELS)?.let { RemoteCatalog.fromJson(it) }
         }.getOrNull()
     }
 
     suspend fun selectModel(modelId: String, width: Int, height: Int): Boolean = withContext(Dispatchers.IO) {
+        if (!localNetworkAllowed()) return@withContext false
         runCatching {
             val body = JSONObject().apply {
                 put("model_id", modelId)
@@ -58,6 +62,7 @@ class RemoteApiClient(
     }
 
     suspend fun fetchStatus(): RemoteHostStatus? = withContext(Dispatchers.IO) {
+        if (!localNetworkAllowed()) return@withContext null
         runCatching {
             get(RemoteProtocol.PATH_STATUS)?.let { RemoteHostStatus.fromJson(it) }
         }.getOrNull()
@@ -69,6 +74,7 @@ class RemoteApiClient(
      * ignored host-side.
      */
     suspend fun stopBackend(modelId: String): Boolean = withContext(Dispatchers.IO) {
+        if (!localNetworkAllowed()) return@withContext false
         runCatching {
             post(RemoteProtocol.PATH_STOP, JSONObject().put("model_id", modelId)) != null
         }.getOrDefault(false)
@@ -76,6 +82,7 @@ class RemoteApiClient(
 
     /** Direct health probe against the native backend on the host. */
     suspend fun checkGenerationHealth(): Boolean = withContext(Dispatchers.IO) {
+        if (!localNetworkAllowed()) return@withContext false
         runCatching {
             val request = Request.Builder()
                 .url("http://$generationHost/health")
