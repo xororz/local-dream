@@ -445,7 +445,9 @@
     <string name="anima_turbo_gptaq_description">画质更高。INT4 (GPTAQ) 2B 动漫 DiT + Qwen3 0.6B，8 步。非商业许可。</string>
     <string name="anima_turbo_gptq_description">更稳定。INT4 (GPTQ) 2B 动漫 DiT + Qwen3 0.6B，8 步。非商业许可。</string>
     <string name="add_custom_dit_model">添加 DiT 模型</string>
-    <string name="custom_dit_model_hint">选择 DiT 权重(.safetensors 或 .gguf)以及配套文件。如果已安装同类型的模型,文本编码器、VAE 和分词器可以留空,将从该模型复用。</string>
+    <string name="custom_dit_model_hint">选择 DiT 权重（.safetensors 或 .gguf）及配套文件。可复用已安装模型的兼容文件。Klein 的文本编码器和分词器需手动选择。</string>
+    <string name="custom_dit_invalid_name">请输入有效的模型名称，不要包含路径分隔符。</string>
+    <string name="custom_dit_incomplete_file">%1$s 为空或不完整。</string>
     <string name="custom_dit_model_type">模型类型</string>
     <string name="custom_dit_weights">DiT 权重</string>
     <string name="custom_dit_convrot">ConvRot INT4 权重 (Snapdragon 8 Gen 2/3)</string>

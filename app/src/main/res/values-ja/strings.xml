@@ -445,7 +445,9 @@
     <string name="anima_turbo_gptaq_description">クオリティー高め。INT4 (GPTAQ) の 2B アニメ向け DiT + Qwen3 0.6B、8 ステップ。非商用ライセンス。</string>
     <string name="anima_turbo_gptq_description">安定。INT4 (GPTQ) の 2B アニメ向け DiT + Qwen3 0.6B、8 ステップ。非商用ライセンス。</string>
     <string name="add_custom_dit_model">DiT モデルを追加</string>
-    <string name="custom_dit_model_hint">DiT の重み (.safetensors か .gguf) と、一緒に使うファイルを選びます。同じ種類のモデルが入っていれば、テキストエンコーダー・VAE・トークナイザーは空のままで、そこから流用します。</string>
+    <string name="custom_dit_model_hint">DiT の重み（.safetensors または .gguf）と対応するファイルを選択してください。インストール済みモデルの互換ファイルを再利用できます。Klein のテキストエンコーダーとトークナイザーは手動で選択してください。</string>
+    <string name="custom_dit_invalid_name">パス区切り文字を含まない有効なモデル名を入力してください。</string>
+    <string name="custom_dit_incomplete_file">%1$s が空か、不完全です。</string>
     <string name="custom_dit_model_type">モデルの種類</string>
     <string name="custom_dit_weights">DiT の重み</string>
     <string name="custom_dit_convrot">ConvRot INT4 の重み (Snapdragon 8 Gen 2/3)</string>

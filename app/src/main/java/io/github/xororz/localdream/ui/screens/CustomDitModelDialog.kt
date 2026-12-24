@@ -2,6 +2,7 @@ package io.github.xororz.localdream.ui.screens
 
 import android.content.Context
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.system.Os
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -21,10 +22,13 @@ import io.github.xororz.localdream.data.DitEngine
 import io.github.xororz.localdream.data.Model
 import io.github.xororz.localdream.data.ModelRepository
 import io.github.xororz.localdream.data.ModelStorage
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
-import java.io.File
 
 /**
  * One DiT model type the import dialog offers. [marker] is the file the model
@@ -64,12 +68,25 @@ private fun supportFilesFor(kind: DitImportKind): List<DitSupportFile> = buildLi
  * Another installed model of the same type (built-in or imported) that already
  * has [file], so the user only has to pick the DiT weights for a fine-tune.
  */
-private fun findReusableFile(context: Context, kind: DitImportKind, file: DitSupportFile, exceptId: String): File? {
-    val dirs = Model.getModelsDir(context).listFiles() ?: return null
+internal fun findReusableFile(modelsDir: File, kind: DitImportKind, file: DitSupportFile): File? {
+    // Klein 4B, 9B and FLUX.3 share a marker and VAE, but use different text encoders.
+    if (kind.ditKind == "klein" && file != DitSupportFile.VAE) return null
+    val dirs = modelsDir.listFiles() ?: return null
     return dirs.asSequence()
-        .filter { it.isDirectory && it.name != exceptId && File(it, kind.marker).isFile }
+        .filter { it.isDirectory && File(it, kind.marker).isFile }
         .map { File(it, file.fileName) }
         .firstOrNull { it.isFile && it.length() > 0L }
+}
+
+internal fun ditModelNameError(modelsDir: File, id: String, ignoreCase: Boolean): Int? = when {
+    id.isBlank() || id == "." || id == ".." || id.any { it == '/' || it == '\\' || it.isISOControl() } ->
+        R.string.custom_dit_invalid_name
+
+    ModelRepository.isReservedModelId(id, ignoreCase) -> R.string.custom_model_id_reserved
+
+    Files.exists(File(modelsDir, id).toPath(), LinkOption.NOFOLLOW_LINKS) -> R.string.rename_name_exists
+
+    else -> null
 }
 
 /**
@@ -94,8 +111,10 @@ fun CustomDitModelDialog(
     var pendingSupport by remember { mutableStateOf<DitSupportFile?>(null) }
 
     val modelId = modelName.replace(" ", "")
-    val isIdReserved = modelId.isNotEmpty() &&
-        ModelRepository.isReservedModelId(modelId, ModelStorage.ignoresCase(context))
+    val modelsDir = remember(context) { Model.getModelsDir(context) }
+    val nameError = remember(modelsDir, modelId) {
+        if (modelId.isEmpty()) null else ditModelNameError(modelsDir, modelId, ModelStorage.ignoresCase(context))
+    }
 
     val ditPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri?.let {
@@ -115,12 +134,12 @@ fun CustomDitModelDialog(
     }
 
     val needed = supportFilesFor(kind)
-    val reusable = remember(kind, modelId) {
-        needed.associateWith { findReusableFile(context, kind, it, modelId) }
+    val reusable = remember(modelsDir, kind) {
+        needed.associateWith { findReusableFile(modelsDir, kind, it) }
     }
     val missing = needed.filter { supportUris[it] == null && reusable[it] == null }
     val ditIsGguf = ditFileName?.endsWith(".gguf", ignoreCase = true) == true
-    val canAdd = modelId.isNotEmpty() && !isIdReserved && ditUri != null && missing.isEmpty()
+    val canAdd = modelId.isNotEmpty() && nameError == null && ditUri != null && missing.isEmpty()
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -145,12 +164,8 @@ fun CustomDitModelDialog(
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     placeholder = { Text(stringResource(R.string.custom_model_name_hint)) },
-                    isError = isIdReserved,
-                    supportingText = if (isIdReserved) {
-                        { Text(stringResource(R.string.custom_model_id_reserved)) }
-                    } else {
-                        null
-                    },
+                    isError = nameError != null,
+                    supportingText = nameError?.let { { Text(stringResource(it)) } },
                 )
 
                 ExposedDropdownMenuBox(
@@ -175,6 +190,7 @@ fun CustomDitModelDialog(
                             DropdownMenuItem(
                                 text = { Text(option.label) },
                                 onClick = {
+                                    if (kind != option) supportUris.clear()
                                     kind = option
                                     kindMenuOpen = false
                                 },
@@ -305,21 +321,30 @@ suspend fun importDitModel(
     onSuccess: () -> Unit,
     onError: (String) -> Unit,
 ) = withContext(Dispatchers.IO) {
-    val modelDir = File(Model.getModelsDir(context), request.modelId)
+    var staging: File? = null
     try {
         withContext(Dispatchers.Main) {
             onStart()
             onProgress(context.getString(R.string.custom_dit_copying))
         }
-        if (modelDir.exists()) modelDir.deleteRecursively()
-        modelDir.mkdirs()
+        val modelsDir = Model.getModelsDir(context)
+        ditModelNameError(modelsDir, request.modelId, ModelStorage.ignoresCase(context))?.let {
+            throw IOException(context.getString(it))
+        }
+        // Keep unfinished imports outside the scanner, on the same volume as the destination.
+        val scratch = ModelStorage.tempDownloadsDir(context).apply { mkdirs() }
+        val modelDir = Files.createTempDirectory(scratch.toPath(), "dit-").toFile()
+        staging = modelDir
 
         val copies = buildList {
             add(request.ditUri to request.ditTargetName)
             request.supportUris.forEach { (file, uri) -> add(uri to file.fileName) }
         }
-        val totalBytes = copies.sumOf { (uri, _) -> sizeOf(context, uri).coerceAtLeast(0L) } +
-            request.reuseFiles.values.sumOf { it.length() }
+        val sizes = buildMap {
+            copies.forEach { (uri, name) -> put(name, sizeOf(context, uri)) }
+            request.reuseFiles.forEach { (file, source) -> put(file.fileName, source.length()) }
+        }
+        val totalBytes = sizes.values.sumOf { it.coerceAtLeast(0L) }
         var copied = 0L
         var lastReported = 0L
         val buffer = ByteArray(1 shl 20)
@@ -331,11 +356,18 @@ suspend fun importDitModel(
             onByteProgress(copied, totalBytes, fraction)
         }
 
+        fun verify(file: File) {
+            if (!isCompleteDitFile(file, sizes.getValue(file.name))) {
+                throw IOException(context.getString(R.string.custom_dit_incomplete_file, file.name))
+            }
+        }
+
         for ((uri, name) in copies) {
+            val target = File(modelDir, name)
             val input = context.contentResolver.openInputStream(uri)
                 ?: throw Exception(context.getString(R.string.cannot_open_file))
             input.use { ins ->
-                File(modelDir, name).outputStream().buffered().use { out ->
+                target.outputStream().buffered().use { out ->
                     while (true) {
                         val n = ins.read(buffer)
                         if (n < 0) break
@@ -345,6 +377,7 @@ suspend fun importDitModel(
                     }
                 }
             }
+            verify(target)
         }
 
         // Reused files: a hard link costs no space when the storage allows it
@@ -358,8 +391,9 @@ suspend fun importDitModel(
                 Log.i("DitImport", "link ${source.name} failed, copying: ${e.message}")
                 false
             }
-            if (!linked) source.copyTo(target, overwrite = true)
-            copied += source.length()
+            if (!linked) source.copyTo(target)
+            verify(target)
+            copied += target.length()
             report(force = true)
         }
 
@@ -367,22 +401,37 @@ suspend fun importDitModel(
         if (request.kind.ditKind == "animadit") {
             writeAnimaDefaults(modelDir, request.ditSourceName)
         }
-        File(modelDir, request.kind.marker).createNewFile()
+        Files.createFile(File(modelDir, request.kind.marker).toPath())
+        // No REPLACE_EXISTING: another import may have claimed the name during the copy.
+        Files.move(modelDir.toPath(), File(modelsDir, request.modelId).toPath())
+        staging = null
 
         withContext(Dispatchers.Main) { onSuccess() }
     } catch (e: Exception) {
         Log.e("DitImport", "import failed", e)
-        if (modelDir.exists()) modelDir.deleteRecursively()
+        staging?.deleteRecursively()
         withContext(Dispatchers.Main) {
             onError(e.message ?: context.getString(R.string.unknown_error))
         }
     }
 }
 
-private fun sizeOf(context: Context, uri: Uri): Long = try {
-    context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
-} catch (_: Exception) {
-    -1L
+internal fun isCompleteDitFile(file: File, expected: Long): Boolean {
+    val actual = file.length()
+    return file.isFile && actual > 0 && (expected < 0 || expected == actual)
+}
+
+private fun sizeOf(context: Context, uri: Uri): Long {
+    val resolver = context.contentResolver
+    // A provider can stream through a pipe but still advertise the size in its metadata.
+    val size = runCatching {
+        resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            val column = cursor.getColumnIndex(OpenableColumns.SIZE)
+            if (column >= 0 && cursor.moveToFirst() && !cursor.isNull(column)) cursor.getLong(column) else null
+        }
+    }.getOrNull()
+    if (size != null && size >= 0) return size
+    return runCatching { resolver.openAssetFileDescriptor(uri, "r")?.use { it.length } }.getOrNull() ?: -1L
 }
 
 /**

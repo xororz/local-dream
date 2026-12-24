@@ -35,6 +35,10 @@ import kotlinx.coroutines.withContext
  */
 object TempCleaner {
     private const val TAG = "TempCleaner"
+    private val modelMarkers = listOf(
+        "finished", "npucustom", "SDXL", "ANIMA",
+        "ZIMAGE", "KLEIN", "QWEN_IMAGE_2_1", "KREA_2_TURBO", "ANIMA_DIT",
+    )
 
     /** Total size in bytes of everything [clean] would remove right now. */
     suspend fun scan(context: Context): Long = withContext(Dispatchers.IO) {
@@ -97,7 +101,7 @@ object TempCleaner {
     // A models/ entry worth keeping. Conservative: anything that even looks
     // like a model, an upscaler or a built-in is preserved; only clearly
     // orphaned entries fall through to deletion.
-    private fun isRecognizedModelEntry(entry: File): Boolean {
+    internal fun isRecognizedModelEntry(entry: File): Boolean {
         // Stray files directly under models/ are never models.
         if (!entry.isDirectory) return false
         val name = entry.name
@@ -107,9 +111,7 @@ object TempCleaner {
         if (name.startsWith("upscaler") || File(entry, "upscaler.bin").exists()) return true
         // Custom models are only listed once one of these markers is written,
         // so a marker-less dir is an unusable, half-finished import.
-        return File(entry, "finished").exists() ||
-            File(entry, "npucustom").exists() ||
-            File(entry, "SDXL").exists()
+        return modelMarkers.any { File(entry, it).exists() }
     }
 
     private fun sizeOf(file: File): Long = if (file.isDirectory) {

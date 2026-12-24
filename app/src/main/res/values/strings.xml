@@ -455,7 +455,9 @@
     <string name="anima_turbo_gptaq_description">Higher quality. INT4 (GPTAQ) 2B anime DiT with Qwen3 0.6B, 8 steps. Non-commercial license.</string>
     <string name="anima_turbo_gptq_description">Stable. INT4 (GPTQ) 2B anime DiT with Qwen3 0.6B, 8 steps. Non-commercial license.</string>
     <string name="add_custom_dit_model">Add DiT Model</string>
-    <string name="custom_dit_model_hint">Pick the DiT weights (.safetensors or .gguf) and the files that go with them. Text encoder, VAE and tokenizer can be left empty when a model of the same type is already installed; they are reused from it.</string>
+    <string name="custom_dit_model_hint">Select the DiT weights (.safetensors or .gguf) and matching files. The app can reuse compatible files from installed models. For Klein, select the text encoder and tokenizer yourself.</string>
+    <string name="custom_dit_invalid_name">Choose a valid model name without path separators.</string>
+    <string name="custom_dit_incomplete_file">%1$s is empty or incomplete.</string>
     <string name="custom_dit_model_type">Model type</string>
     <string name="custom_dit_weights">DiT weights</string>
     <string name="custom_dit_convrot">ConvRot INT4 weights (Snapdragon 8 Gen 2/3)</string>
