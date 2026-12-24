@@ -1,0 +1,120 @@
+diff --git a/src/model/common/rope.hpp b/src/model/common/rope.hpp
+index 279c2e0..2b82654 100644
+--- a/src/model/common/rope.hpp
++++ b/src/model/common/rope.hpp
+@@ -972,6 +972,59 @@ namespace Rope {
+         return x_out;
+     }
+ 
++    // Rope from a precomputed table, for the non-interleaved (rotate-half) layout.
++    //
++    // apply_rope() builds the rotated halves with two ggml_repeat calls that grow a
++    // size-1 first dimension to 2, and multiplies rows that are 2 floats long. Backends
++    // with a row-wise kernel (Hexagon HTP) handle that very slowly. This computes the
++    // same rotation as  x * C + swap_halves(x) * S  on rows that are d_head long:
++    //   C = [ M00 | M11 ],  S = [ M01 | M10 ]   (M = the 2x2 matrix of apply_rope())
++    // so no REPEAT is needed, and the tables broadcast over the heads.
++    //
++    // x:      [d_head, n_head, L, N]
++    // pe_tab: [d_head, L, 2]  (plane 0 = C, plane 1 = S), see make_rope_table()
++    // return: [d_head, L, n_head*N]
++    __STATIC_INLINE__ ggml_tensor* apply_rope_table(ggml_context* ctx,
++                                                    ggml_tensor* x,
++                                                    ggml_tensor* pe_tab) {
++        const int64_t d_head = x->ne[0];
++        const int64_t n_head = x->ne[1];
++        const int64_t L      = x->ne[2];
++        const int64_t N      = x->ne[3];
++        GGML_ASSERT(d_head % 2 == 0 && pe_tab->ne[0] == d_head && pe_tab->ne[1] == L && pe_tab->ne[2] == 2);
++
++        x = ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));  // [d_head, L, n_head, N]
++        x = ggml_reshape_3d(ctx, x, d_head, L, n_head * N);
++
++        const int64_t half = d_head / 2;
++        auto xa            = ggml_view_3d(ctx, x, half, L, n_head * N, x->nb[1], x->nb[2], 0);
++        auto xb            = ggml_view_3d(ctx, x, half, L, n_head * N, x->nb[1], x->nb[2], half * x->nb[0]);
++        auto swapped       = ggml_concat(ctx, xb, xa, 0);  // [d_head, L, n_head*N]
++
++        auto c = ggml_view_3d(ctx, pe_tab, d_head, L, 1, pe_tab->nb[1], pe_tab->nb[2], 0);
++        auto s = ggml_view_3d(ctx, pe_tab, d_head, L, 1, pe_tab->nb[1], pe_tab->nb[2], pe_tab->nb[2]);
++        return ggml_add_inplace(ctx, ggml_mul(ctx, x, c), ggml_mul(ctx, swapped, s));
++    }
++
++    // Host side of apply_rope_table(): turns a flat [L, half, 2, 2] table (the layout of the
++    // [2, 2, half, L] pe tensor taken by apply_rope()) into [2][L][2*half] floats.
++    __STATIC_INLINE__ std::vector<float> make_rope_table(const std::vector<float>& pe, int64_t half) {
++        const int64_t L = static_cast<int64_t>(pe.size()) / (4 * half);
++        std::vector<float> tab(static_cast<size_t>(2 * L * 2 * half));
++        float* c = tab.data();
++        float* s = tab.data() + L * 2 * half;
++        for (int64_t l = 0; l < L; ++l) {
++            for (int64_t i = 0; i < half; ++i) {
++                const float* m                = &pe[(l * half + i) * 4];  // m[a*2+b] = M[a][b]
++                c[l * 2 * half + i]           = m[0];
++                c[l * 2 * half + half + i]    = m[3];
++                s[l * 2 * half + i]           = m[1];
++                s[l * 2 * half + half + i]    = m[2];
++            }
++        }
++        return tab;
++    }
++
+     __STATIC_INLINE__ ggml_tensor* attention(GGMLRunnerContext* ctx,
+                                              ggml_tensor* q,
+                                              ggml_tensor* k,
+diff --git a/src/model/diffusion/anima.hpp b/src/model/diffusion/anima.hpp
+index 930efac..db1ac64 100644
+--- a/src/model/diffusion/anima.hpp
++++ b/src/model/diffusion/anima.hpp
+@@ -235,8 +235,9 @@ namespace Anima {
+                 if (pe_k == nullptr) {
+                     pe_k = pe_q;
+                 }
+-                auto q_rope = Rope::apply_rope(ctx->ggml_ctx, q4, pe_q, false);
+-                auto k_rope = Rope::apply_rope(ctx->ggml_ctx, k4, pe_k, false);
++                // pe_q / pe_k are rope tables, see Rope::make_rope_table()
++                auto q_rope = Rope::apply_rope_table(ctx->ggml_ctx, q4, pe_q);
++                auto k_rope = Rope::apply_rope_table(ctx->ggml_ctx, k4, pe_k);
+                 attn_out    = ggml_ext_attention_ext(ctx->ggml_ctx,
+                                                      ctx->backend,
+                                                      q_rope,
+@@ -568,6 +569,10 @@ namespace Anima {
+         std::vector<float> image_pe_vec;
+         std::vector<float> adapter_q_pe_vec;
+         std::vector<float> adapter_k_pe_vec;
++        // Tables for Rope::apply_rope_table(); the tensors below read from these.
++        std::vector<float> image_pe_tab;
++        std::vector<float> adapter_q_pe_tab;
++        std::vector<float> adapter_k_pe_tab;
+         AnimaConfig config;
+         AnimaNet net;
+ 
+@@ -670,8 +675,9 @@ namespace Anima {
+                                                            1.0f,
+                                                            ref_latents);
+             int64_t image_pos_len = static_cast<int64_t>(image_pe_vec.size()) / (2 * 2 * (config.head_dim / 2));
+-            auto image_pe         = ggml_new_tensor_4d(compute_ctx, GGML_TYPE_F32, 2, 2, config.head_dim / 2, image_pos_len);
+-            set_backend_tensor_data(image_pe, image_pe_vec.data());
++            image_pe_tab          = Rope::make_rope_table(image_pe_vec, config.head_dim / 2);
++            auto image_pe         = ggml_new_tensor_3d(compute_ctx, GGML_TYPE_F32, config.head_dim, image_pos_len, 2);
++            set_backend_tensor_data(image_pe, image_pe_tab.data());
+ 
+             ggml_tensor* adapter_q_pe = nullptr;
+             ggml_tensor* adapter_k_pe = nullptr;
+@@ -685,10 +691,12 @@ namespace Anima {
+                 int64_t target_pos_len = static_cast<int64_t>(adapter_q_pe_vec.size()) / (2 * 2 * 32);
+                 int64_t source_pos_len = static_cast<int64_t>(adapter_k_pe_vec.size()) / (2 * 2 * 32);
+ 
+-                adapter_q_pe = ggml_new_tensor_4d(compute_ctx, GGML_TYPE_F32, 2, 2, 32, target_pos_len);
+-                adapter_k_pe = ggml_new_tensor_4d(compute_ctx, GGML_TYPE_F32, 2, 2, 32, source_pos_len);
+-                set_backend_tensor_data(adapter_q_pe, adapter_q_pe_vec.data());
+-                set_backend_tensor_data(adapter_k_pe, adapter_k_pe_vec.data());
++                adapter_q_pe_tab = Rope::make_rope_table(adapter_q_pe_vec, 32);
++                adapter_k_pe_tab = Rope::make_rope_table(adapter_k_pe_vec, 32);
++                adapter_q_pe     = ggml_new_tensor_3d(compute_ctx, GGML_TYPE_F32, 64, target_pos_len, 2);
++                adapter_k_pe     = ggml_new_tensor_3d(compute_ctx, GGML_TYPE_F32, 64, source_pos_len, 2);
++                set_backend_tensor_data(adapter_q_pe, adapter_q_pe_tab.data());
++                set_backend_tensor_data(adapter_k_pe, adapter_k_pe_tab.data());
+             }
+ 
+             auto runner_ctx = get_context();

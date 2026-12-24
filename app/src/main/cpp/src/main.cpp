@@ -50,6 +50,10 @@
 //   zimage/klein: tokenizer.json dit.safetensors (or dit.gguf) llm.gguf vae.safetensors
 //   qwen21:  tokenizer.json dit.safetensors llm.gguf llm_vision.gguf vae.safetensors
 //   krea2turbo: tokenizer.json dit.gguf llm.gguf llm_vision.gguf vae.safetensors
+//   animadit: tokenizer.json dit.safetensors (or dit.gguf) llm.gguf vae.safetensors
+//            (Anima on the DiT engine; llm.gguf is Qwen3 0.6B Base, the VAE is
+//            the Qwen Image / Wan 2.1 VAE. sd.cpp builds the T5 ids for the LLM
+//            adapter itself, so no tokenizer_t5.json.)
 // SD15/SDXL CLIP runs on MNN (CPU); Anima's CLIP (clip.bin) runs on QNN/HTP
 // (the C++ side still does the qwen token_emb lookup -> input_embedding).
 struct ServerOptions {
@@ -63,6 +67,7 @@ struct ServerOptions {
     kFlux2Klein,
     kQwenImage21,
     kKrea2Turbo,
+    kAnimaDit,
   };
 
   int port = 8081;
@@ -102,7 +107,8 @@ struct ServerOptions {
   // DiT formats served by libdit_engine.so: no fixed canvas, no QNN contexts.
   bool isDit() const {
     return type == ModelType::kZImage || type == ModelType::kFlux2Klein ||
-           type == ModelType::kQwenImage21 || type == ModelType::kKrea2Turbo;
+           type == ModelType::kQwenImage21 || type == ModelType::kKrea2Turbo ||
+           type == ModelType::kAnimaDit;
   }
 };
 
@@ -110,7 +116,7 @@ static void showHelp() {
   std::cout
       << "Usage:\n"
          "  stable_diffusion_core --type "
-         "<sd15cpu|sd15npu|sdxl|sdxlmnn|anima|zimage|klein|qwen21|krea2turbo> "
+         "<sd15cpu|sd15npu|sdxl|sdxlmnn|anima|zimage|klein|qwen21|krea2turbo|animadit> "
          "--model_dir <dir> [--lib_dir <dir>] [options]\n"
          "  stable_diffusion_core --upscaler_mode [--lib_dir <dir>] "
          "[options]\n"
@@ -119,7 +125,7 @@ static void showHelp() {
          "Modes:\n"
          "  --type <type>          Model format: sd15cpu (MNN), sd15npu "
          "(QNN), sdxl (QNN), sdxlmnn (MNN), anima (QNN), "
-         "zimage/klein/qwen21/krea2turbo "
+         "zimage/klein/qwen21/krea2turbo/animadit "
          "(DiT engine)\n"
          "  --upscaler_mode        Upscale-only server, no diffusion model\n"
          "  --convert <dir>        Convert model.safetensors in <dir> to MNN "
@@ -142,7 +148,9 @@ static void showHelp() {
          "  --no_img2img           Disable img2img/inpaint; modular backends\n"
          "                         also skip the VAE encoder\n"
          "  --use_v_pred           v-prediction model\n"
-         "  --lowram               (sdxl/anima) load/release models per stage\n"
+         "  --lowram               (sdxl/anima) load/release models per stage;\n"
+         "                         (DiT) with --dit_convrot, also stream the\n"
+         "                         DiT from disk instead of keeping it resident\n"
          "  --anima_seq_dit        (anima+lowram) never keep both DiT halves "
          "resident; for 12GB devices\n"
          "  --dit_convrot          Use dit-convrot.safetensors with TE on disk\n"
@@ -299,6 +307,8 @@ static ServerOptions processCommandLine(int argc, char **argv) {
     opts.type = ServerOptions::ModelType::kQwenImage21;
   else if (typeStr == "krea2turbo")
     opts.type = ServerOptions::ModelType::kKrea2Turbo;
+  else if (typeStr == "animadit")
+    opts.type = ServerOptions::ModelType::kAnimaDit;
   else
     showHelpAndExit(typeStr.empty() ? "Missing --type"
                                     : "Invalid --type: " + typeStr);
@@ -381,18 +391,31 @@ static std::unique_ptr<Pipeline> createPipeline(const ServerOptions &opts,
         (std::filesystem::path(opts.lib_dir) / "libdit_engine.so").string();
     if (!std::filesystem::exists(engine_path))
       showHelpAndExit("DiT engine not installed: " + engine_path);
-    const dit_model_kind kind =
-        opts.type == ServerOptions::ModelType::kZImage
-            ? DIT_MODEL_Z_IMAGE
-            : opts.type == ServerOptions::ModelType::kFlux2Klein
-                  ? DIT_MODEL_FLUX2_KLEIN
-                  : opts.type == ServerOptions::ModelType::kKrea2Turbo
-                        ? DIT_MODEL_KREA_2_TURBO
-                        : DIT_MODEL_QWEN_IMAGE_2_1;
+    dit_model_kind kind = DIT_MODEL_QWEN_IMAGE_2_1;
+    switch (opts.type) {
+      case ServerOptions::ModelType::kZImage:
+        kind = DIT_MODEL_Z_IMAGE;
+        break;
+      case ServerOptions::ModelType::kFlux2Klein:
+        kind = DIT_MODEL_FLUX2_KLEIN;
+        break;
+      case ServerOptions::ModelType::kKrea2Turbo:
+        kind = DIT_MODEL_KREA_2_TURBO;
+        break;
+      case ServerOptions::ModelType::kAnimaDit:
+        kind = DIT_MODEL_ANIMA;
+        break;
+      default:
+        break;
+    }
     return std::make_unique<PipelineDit>(
         text_encoder, opts.model_dir, engine_path, dit_path, llm_path,
         llm_vision_path, vae_path, kind, opts.dit_backend,
-        opts.dit_convrot ? "te=disk" : opts.dit_params_backend,
+        // ConvRot keeps the DiT resident between generations to skip its
+        // reload. --lowram trades that for all=disk: on devices whose HTP
+        // window cannot hold the DiT next to the TE or VAE (8 Gen 3 at
+        // 1024x1024, any second generation), only one stage stays mapped.
+        opts.dit_convrot && !opts.lowram ? "te=disk" : opts.dit_params_backend,
         opts.dit_threads, opts.dit_vae_tile_size, !opts.no_img2img);
   }
 

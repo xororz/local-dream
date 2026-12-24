@@ -7,13 +7,17 @@
 #include "DitEngine.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <mutex>
 #include <string>
 #include <vector>
 
+#include "ggml-backend.h"
 #include "stable-diffusion.h"
 
 namespace {
@@ -81,15 +85,35 @@ struct dit_ctx {
   dit_model_kind kind = DIT_MODEL_Z_IMAGE;
   std::string last_error;
   int preview_interval = 0;
+  // Name of the ggml backend device the diffusion model runs on ("HTP0" by default), and whether
+  // its session failed. A failed HTP session cannot run anything else until the process
+  // restarts, so every later generate() fails fast with the same error instead of touching it.
+  std::string htp_dev_name;
+  bool htp_lost = false;
+  // Ceiling (MiB) on the compute buffer of one graph segment on the HTP backend; 0 = none. Enforced
+  // by stable-diffusion.cpp-htp-compute-limit.patch through LOCALDREAM_HTP_MAX_COMPUTE_MIB, and
+  // compute_limit_hit records that it fired during the current generation.
+  int compute_limit_mib = 0;
+  bool compute_limit_hit = false;
 };
 
 namespace {
+
+// Stable prefix so a client can recognise this error and show its own text. The wording below it
+// is for logs and for clients that just print the message.
+constexpr const char *kHtpSessionLostMsg =
+    "htp_session_lost: the HTP (DSP) session was lost, most likely because the device ran out of "
+    "memory at this resolution or prompt length. Use a smaller resolution or a shorter prompt, "
+    "then reload the model.";
 
 void forward_log(enum sd_log_level_t level, const char *text, void *) {
   // stable-diffusion.cpp uses the same global progress callback for model
   // loading, tiled VAE work and sampling. Its image pipeline emits these
   // messages immediately around sd->sample(), so use them to preserve the
   // stage across the otherwise phase-less callback ABI.
+  if (g_active.ctx && text && std::strstr(text, "htp_compute_limit:")) {
+    g_active.ctx->compute_limit_hit = true;  // logged by the sd.cpp compute-limit patch
+  }
   if (g_active.ctx && text) {
     if (std::strstr(text, "generating image:")) {
       g_active.sampling = true;
@@ -138,6 +162,107 @@ void forward_preview(int step, int frame_count, sd_image_t *frames, bool, void *
   }
 }
 
+namespace {
+
+// With one HTP device the whole model runs in a single session, and how much
+// that session can map through FastRPC varies by device: most v73 parts take
+// ~3 GiB, the Xperia 1 V less, and an 8 Gen 3 (v75, ndev 1) about 3.1 GiB.
+// ggml-hexagon measures it when ndev == 1; size --max-vram from that so sd.cpp
+// streams the models per segment instead of failing to map them whole.
+// Two or more HTP devices (each with its own session) keep the old behaviour.
+constexpr size_t kMiB = 1024 * 1024;
+// Left for mappings the model manager does not count (fences, op batches).
+// 256 MiB is what worked by hand on the Xperia 1 V (vmem 1792 MiB, budget 1.5 GiB).
+constexpr size_t kHtpBudgetHeadroom = 256 * kMiB;
+// DiT activations at 1024x1024 (Qwen Image 2.1 measures ~975 MB). If the
+// weights plus this do not fit the budget, the weights must be evictable.
+constexpr size_t kDitComputeReserve = 1024 * kMiB;
+
+// v73 (8 Gen 2) loses its DSP session when a DiT graph segment needs more compute buffer than some
+// size between 807 and 908 MiB (iQOO 11S, 1024px: Krea 2 Turbo passed at 807 and failed at 908 and
+// 923; FLUX.2 klein 4B 1024 fails too, its size was not recorded). 860 MiB sits between the largest
+// passing and the smallest failing sample, so it rejects the failing runs while leaving the passing
+// one alone. It is a bracket from a few samples, not a measured edge: tune it with
+// LOCALDREAM_HTP_MAX_COMPUTE_MIB (0 disables). The figures are the "compute buffer size" MB log
+// values, which are MiB. Qwen Image 2.1 is exempt: it has no single_blocks stage and ran at 970 MiB.
+constexpr int kHtpV73ComputeLimitMiB = 860;
+
+struct HtpAutoBudget {
+  std::string max_vram;   // sd.cpp --max-vram value, GiB
+  bool params_disk = false;
+  int arch = 0;           // Hexagon arch (73, 75, ...) when the measurement succeeded
+};
+
+// LOCALDREAM_HTP_MAX_COMPUTE_MIB as the host process had it, read once before this engine ever sets
+// it (generate() exports the limit of the running context there).
+const char *user_htp_compute_limit() {
+  static const std::string value = [] {
+    const char *env = std::getenv("LOCALDREAM_HTP_MAX_COMPUTE_MIB");
+    return std::string(env ? env : "");
+  }();
+  return value.empty() ? nullptr : value.c_str();
+}
+
+std::string diffusion_device_name(const char *backend) {
+  const std::string spec = backend ? backend : "";
+  const std::string key = "diffusion=";
+  size_t pos = spec.find(key);
+  if (pos == std::string::npos) return "HTP0";
+  pos += key.size();
+  const size_t end = spec.find(',', pos);
+  return spec.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+}
+
+bool htp_auto_budget(const dit_ctx_params *params, HtpAutoBudget *out) {
+  const std::string dev_name = diffusion_device_name(params->backend);
+  ggml_backend_dev_t dev = ggml_backend_dev_by_name(dev_name.c_str());
+  if (!dev) return false;
+  // ndev >= 2: every device has its own window, so the old fixed budget stands.
+  if (ggml_backend_reg_dev_count(ggml_backend_dev_backend_reg(dev)) >= 2) return false;
+  using get_vmem_fn = bool (*)(ggml_backend_dev_t, int *, size_t *);
+  auto get_vmem = reinterpret_cast<get_vmem_fn>(ggml_backend_reg_get_proc_address(
+      ggml_backend_dev_backend_reg(dev), "ggml_backend_hexagon_dev_get_vmem"));
+  int arch = 0;
+  size_t vmem = 0;
+  if (!get_vmem || !get_vmem(dev, &arch, &vmem)) return false;
+  out->arch = arch;
+  if (vmem <= kHtpBudgetHeadroom) return false;
+
+  const size_t budget = vmem - kHtpBudgetHeadroom;
+  // Round down so the budget never exceeds what was measured.
+  const double gib = std::floor(budget / (1024.0 * kMiB) * 1000.0) / 1000.0;
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%.3f", gib);
+  out->max_vram = buf;
+
+  std::error_code ec;
+  const auto dit_bytes = std::filesystem::file_size(params->diffusion_model_path, ec);
+  out->params_disk = ec || dit_bytes + kDitComputeReserve > budget;
+
+  char msg[256];
+  std::snprintf(msg, sizeof(msg),
+                "%s v%d maps %zu MiB: max_vram %s GiB, DiT %llu MiB -> %s\n",
+                dev_name.c_str(), arch, vmem / kMiB, out->max_vram.c_str(),
+                ec ? 0ull : static_cast<unsigned long long>(dit_bytes / kMiB),
+                out->params_disk ? "params all=disk (streamed)" : "params kept");
+  forward_log(SD_LOG_INFO, msg, nullptr);
+  return true;
+}
+
+// Check for a lost queue or a sticky DSP error. Only v73 reports these here.
+// Other backends (or a ggml-hexagon without the hook) read as "not lost".
+bool htp_session_lost(const std::string &dev_name) {
+  if (dev_name.empty()) return false;
+  ggml_backend_dev_t dev = ggml_backend_dev_by_name(dev_name.c_str());
+  if (!dev) return false;
+  using lost_fn = bool (*)(ggml_backend_dev_t);
+  auto is_lost = reinterpret_cast<lost_fn>(ggml_backend_reg_get_proc_address(
+      ggml_backend_dev_backend_reg(dev), "ggml_backend_hexagon_dev_session_lost"));
+  return is_lost && is_lost(dev);
+}
+
+}  // namespace
+
 dit_ctx *engine_create(const dit_ctx_params *params) {
   g_create_error.clear();
   if (!params || !params->diffusion_model_path || !params->llm_path || !params->vae_path) {
@@ -162,9 +287,25 @@ dit_ctx *engine_create(const dit_ctx_params *params) {
   if (params->backend && params->backend[0]) sd_params.backend = params->backend;
   if (params->params_backend && params->params_backend[0])
     sd_params.params_backend = params->params_backend;
+  // With a single HTP device, size --max-vram from the measured HTP window and make the DiT
+  // evictable when it cannot stay mapped next to its activations.
+  HtpAutoBudget auto_budget;
+  if (htp_auto_budget(params, &auto_budget)) {
+    sd_params.max_vram = auto_budget.max_vram.c_str();
+    if (auto_budget.params_disk) sd_params.params_backend = "all=disk";
+  }
 
   auto *ctx = new dit_ctx();
   ctx->kind = params->kind;
+  ctx->htp_dev_name = diffusion_device_name(params->backend);
+  // Compute buffer ceiling: an explicit LOCALDREAM_HTP_MAX_COMPUTE_MIB wins; otherwise only below
+  // v75 and not for Qwen Image 2.1. v75+ stays unlimited.
+  if (const char *user_limit = user_htp_compute_limit()) {
+    ctx->compute_limit_mib = std::max(0, std::atoi(user_limit));
+  } else if (auto_budget.arch > 0 && auto_budget.arch < 75 &&
+             params->kind != DIT_MODEL_QWEN_IMAGE_2_1) {
+    ctx->compute_limit_mib = kHtpV73ComputeLimitMiB;
+  }
   ctx->sd = new_sd_ctx(&sd_params);
   if (!ctx->sd) {
     g_create_error = "new_sd_ctx failed";
@@ -187,6 +328,16 @@ bool engine_generate(dit_ctx *ctx, const dit_gen_params *params, dit_progress_cb
   ctx->last_error.clear();
 
   std::lock_guard<std::mutex> lock(g_gen_mutex);
+
+  if (ctx->htp_lost) {
+    ctx->last_error = kHtpSessionLostMsg;
+    return false;
+  }
+
+  // The limit is process-wide state read by stable-diffusion.cpp; generations are serialized by
+  // g_gen_mutex, so export this context's value (0 = none) for the run that follows.
+  ctx->compute_limit_hit = false;
+  setenv("LOCALDREAM_HTP_MAX_COMPUTE_MIB", std::to_string(ctx->compute_limit_mib).c_str(), 1);
 
   sd_img_gen_params_t gen;
   sd_img_gen_params_init(&gen);
@@ -289,8 +440,21 @@ bool engine_generate(dit_ctx *ctx, const dit_gen_params *params, dit_progress_cb
   // Clear the sticky cancel flag so the context stays usable afterwards.
   if (cancelled) sd_cancel_generation(ctx->sd, SD_CANCEL_RESET);
 
-  if (!ok || image_count < 1 || !images || !images[0].data) {
+  // The final DSP batch can fail in synchronize(), after ggml reported success.
+  // Discard any pixels returned by sd.cpp in that case.
+  ctx->htp_lost = htp_session_lost(ctx->htp_dev_name);
+  if (ctx->htp_lost || !ok || image_count < 1 || !images || !images[0].data) {
     ctx->last_error = cancelled ? "cancelled" : "generate_image failed";
+    if (!cancelled && ctx->htp_lost) {
+      ctx->last_error = kHtpSessionLostMsg;
+    } else if (!cancelled && ctx->compute_limit_hit) {
+      // Refused before the segment ran, so the session is intact and the next request can proceed.
+      ctx->last_error =
+          "htp_compute_limit: this resolution and prompt length need a larger compute buffer than "
+          "this device can run reliably (limit " +
+          std::to_string(ctx->compute_limit_mib) +
+          " MiB). Use a smaller resolution or a shorter prompt.";
+    }
     if (images) free_sd_images(images, std::max(0, image_count));
     return false;
   }

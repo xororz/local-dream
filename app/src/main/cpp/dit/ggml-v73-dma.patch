@@ -1,0 +1,119 @@
+diff --git a/src/ggml-hexagon/htp/dma-queue.h b/src/ggml-hexagon/htp/dma-queue.h
+index 190ca3a..1c359e7 100644
+--- a/src/ggml-hexagon/htp/dma-queue.h
++++ b/src/ggml-hexagon/htp/dma-queue.h
+@@ -5,6 +5,7 @@
+ #include <hexagon_types.h>
+ #include <stdbool.h>
+ #include <stdint.h>
++#include <string.h>
+ #include "hex-utils.h"
+ 
+ #include "hex-profile.h"
+@@ -297,9 +298,67 @@ static inline uint32_t dma_queue_capacity(dma_queue * q) {
+ #if __HVX_ARCH__ < 75
+ 
+ // Overflow-safe DMA push: all 2d descriptor fields (row_size, nrows, src_stride, dst_stride) are 16-bit, max 65535.
+-// This version transparently handles values that exceed the 16-bit limit and submits chained DMA transtions.
++//
++// Callers treat dma_queue_push() as one queue entry: they push src/dst pairs
++// and later pop the same number of entries, using the returned dptr as the
++// scratchpad pointer. Every path below therefore adds exactly one ring entry
++// carrying the caller's dptr and never pops entries the caller still owns.
++//
++// The previous row-by-row fallback broke both rules (one entry per row, an
++// internal dma_queue_flush() that drained earlier entries, and a last entry
++// pointing at the final row). With large-stride views, e.g. a GLU over a split
++// fused MLP output on FLUX.2 klein (row stride > 64 KiB), a later pop came back
++// empty and the HVX kernel dereferenced NULL (TLBMISS, Bad VA 0).
+ 
+ #define DMA_MAX_FIELD_VAL 65535u
++#define DMA_MAX_1D_SIZE   0xFFFFFFu  // 1d size field is 24 bits
++
++// Wait until every descriptor already in the ring has completed, without
++// popping anything: the caller still owns those entries.
++static inline void dma_queue_wait_inflight(dma_queue * q) {
++    dma_ring * r = q->ring;
++    for (uint32_t i = r->pop_idx; i != r->push_idx; i = (i + 1) & r->idx_mask) {
++        volatile dma_descriptor_2d * desc = &r->desc[i];
++        while (!desc->done) {
++            dmpoll();
++        }
++    }
++}
++
++// Transfers the v73 2d engine cannot describe are copied by the DSP itself.
++// In-flight descriptors are drained first so the copy is ordered the same way
++// a hardware transfer would be, and the result is recorded as one entry that
++// is already complete. DDR sides are cleaned/invalidated so DMA queues that
++// bypass the cache see the same bytes.
++static inline bool dma_queue_push_cpu_copy(dma_queue * q, dma_ptr dptr, size_t dst_stride, size_t src_stride,
++                                           size_t row_size, size_t nrows) {
++    dma_ring * r = q->ring;
++    if (((r->push_idx + 1) & r->idx_mask) == r->pop_idx) {
++        return false;  // ring full: nothing copied, caller may pop and retry
++    }
++
++    dma_queue_wait_inflight(q);
++
++    const uint8_t * src     = (const uint8_t *) dptr.src;
++    uint8_t *       dst     = (uint8_t *) dptr.dst;
++    const bool      src_ddr = !dma_is_vtcm(q, src);
++    const bool      dst_ddr = !dma_is_vtcm(q, dst);
++
++    for (size_t i = 0; i < nrows; i++) {
++        const uint8_t * s = src + i * src_stride;
++        uint8_t *       d = dst + i * dst_stride;
++        if (src_ddr) {
++            hex_l2flush((void *) s, row_size);
++        }
++        memcpy(d, s, row_size);
++        if (dst_ddr) {
++            hex_l2flush(d, row_size);
++        }
++    }
++
++    // nrows == 0 records the caller's dptr as an already-completed entry.
++    return dma_queue_push_single_2d(q, dptr, 0, 0, 0, 0);
++}
+ 
+ static inline bool dma_queue_push(dma_queue *q, dma_ptr dptr, size_t dst_stride, size_t src_stride, size_t row_size, size_t nrows) {
+     // Fast path: everything fits in 16 bits
+@@ -311,30 +370,16 @@ static inline bool dma_queue_push(dma_queue *q, dma_ptr dptr, size_t dst_stride,
+         return dma_queue_push_single_2d(q, dptr, dst_stride, src_stride, row_size, nrows);
+     }
+ 
+-    // Contiguous block
+-    // Use 1d DMA mode which supports sizes up to 24-bits (16MB)
++    // Contiguous block: one 1d descriptor, up to 24 bits (16 MiB)
+     if (nrows == 1 || (row_size == src_stride && row_size == dst_stride)) {
+-        size_t total = row_size * nrows;
+-        return dma_queue_push_single_1d(q, dptr, total);
+-    }
+-
+-    // Stride overflow - fall back to row-by-row.
+-    {
+-        const uint8_t *src = (const uint8_t *) dptr.src;
+-        uint8_t       *dst = (uint8_t *)       dptr.dst;
+-        size_t r = 0;
+-        while (r + 1 < nrows) {
+-            dma_ptr p = dma_make_ptr(dst + r * dst_stride, src + r * src_stride);
+-            if (!dma_queue_push_single_1d(q, p, row_size)) {
+-                dma_queue_flush(q);
+-            } else {
+-                r++;
+-            }
++        const size_t total = row_size * nrows;
++        if (total <= DMA_MAX_1D_SIZE) {
++            return dma_queue_push_single_1d(q, dptr, total);
+         }
+-        dma_queue_flush(q);
+-        dma_ptr p = dma_make_ptr(dst + r * dst_stride, src + r * src_stride);
+-        return dma_queue_push_single_1d(q, p, row_size);
+     }
++
++    // Stride/row overflow, or a contiguous block over 16 MiB
++    return dma_queue_push_cpu_copy(q, dptr, dst_stride, src_stride, row_size, nrows);
+ }
+ 
+ #else // HVX_ARCH >= 75

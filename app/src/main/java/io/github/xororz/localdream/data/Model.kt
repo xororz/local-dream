@@ -126,7 +126,8 @@ data class Model(
     val isCustom: Boolean = false,
     val isSdxl: Boolean = false,
     val isAnima: Boolean = false,
-    // DiT packages run by libdit_engine.so: "zimage", "klein", "qwen21" or "krea2turbo".
+    // DiT packages run by libdit_engine.so: "zimage", "klein", "qwen21", "krea2turbo"
+    // or "animadit" (Anima on the DiT engine; the QNN Anima package is isAnima).
     val ditKind: String = "",
     // Files that make up a package downloaded file-by-file rather than as one
     // zip, as "<path under baseUrl>|<name on disk>" pairs. Used by the DiT
@@ -358,6 +359,33 @@ data class Model(
             "Osrivers/wan_2.1_vae.safetensors/resolve/main/wan_2.1_vae.safetensors|vae.safetensors",
         )
 
+        // Anima turbo v1.2 on the DiT engine. sd.cpp recognises Anima from the
+        // llm_adapter weights in the DiT file, so the package only needs the
+        // usual dit/llm/vae/tokenizer layout. ConvRot devices (v73/v75) get the
+        // INT4 convrot_w4a4 conversion; newer ones read the original bf16 file.
+        // The text encoder is Qwen3 0.6B Base: at this size Q8_0 costs ~0.6GB
+        // and the Hexagon backend runs Q8_0 matmuls natively.
+        private fun animaTurboPackageFiles(convRot: String) = listOf(
+            ditFile(
+                "circlestone-labs/Anima/resolve/main/split_files/diffusion_models/" +
+                    "anima-turbo-v1.2.safetensors|dit.safetensors",
+                convRot,
+            ),
+            "mradermacher/Qwen3-0.6B-Base-GGUF/resolve/main/Qwen3-0.6B-Base.Q8_0.gguf|llm.gguf",
+            "circlestone-labs/Anima/resolve/main/split_files/vae/qwen_image_vae.safetensors|vae.safetensors",
+            "Qwen/Qwen3-0.6B-Base/resolve/main/tokenizer.json|tokenizer.json",
+        )
+
+        val ANIMA_TURBO_PACKAGE_FILES = animaTurboPackageFiles(
+            "CloverTech/Anima-turbo-v1.2-INT4-ConvRot/resolve/main/" +
+                "anima-turbo-v1.2-int4_convrot.safetensors",
+        )
+
+        val ANIMA_TURBO_GPTAQ_PACKAGE_FILES = animaTurboPackageFiles(
+            "CloverTech/Anima-turbo-v1.2-INT4-ConvRot-GPTAQ/resolve/main/" +
+                "anima-turbo-v1.2-int4_convrot_gptaq.safetensors",
+        )
+
         fun isDeviceSupported(): Boolean {
             val soc = getDeviceSoc()
             return getChipsetSuffix(soc) != null
@@ -419,6 +447,7 @@ data class Model(
             "klein" -> "KLEIN"
             "qwen21" -> "QWEN_IMAGE_2_1"
             "krea2turbo" -> "KREA_2_TURBO"
+            "animadit" -> "ANIMA_DIT"
             else -> ""
         }
 
@@ -603,6 +632,7 @@ class ModelRepository private constructor(private val context: Context) {
                 val kleinFile = File(dir, "KLEIN")
                 val qwenImage21File = File(dir, "QWEN_IMAGE_2_1")
                 val krea2TurboFile = File(dir, "KREA_2_TURBO")
+                val animaDitFile = File(dir, "ANIMA_DIT")
 
                 when {
                     zImageFile.exists() && DitEngine.isSupportedDevice() ->
@@ -616,6 +646,9 @@ class ModelRepository private constructor(private val context: Context) {
 
                     krea2TurboFile.exists() && DitEngine.isSupportedDevice() ->
                         customModels.add(createCustomModel(dir, isNpu = true, ditKind = "krea2turbo"))
+
+                    animaDitFile.exists() && DitEngine.isSupportedDevice() ->
+                        customModels.add(createCustomModel(dir, isNpu = true, ditKind = "animadit"))
 
                     animaFile.exists() ->
                         customModels.add(createCustomModel(dir, isNpu = true, isAnima = true))
@@ -681,6 +714,10 @@ class ModelRepository private constructor(private val context: Context) {
                 add(createQwenImage21Model())
                 add(createQwenImage21Model(turbo = true))
                 add(createKrea2TurboModel())
+                // Only ConvRot devices have two weight sets; newer ones read the
+                // same bf16 file for both, so they get a single entry.
+                if (DitEngine.usesConvRotWeights()) add(createAnimaTurboModel(context, baseUrl, gptaq = true))
+                add(createAnimaTurboModel(context, baseUrl))
             }
             if (isSdxlCapableSoc(getDeviceSoc())) {
                 add(createIllustriousV16Model())
@@ -1238,6 +1275,7 @@ class ModelRepository private constructor(private val context: Context) {
             // DiT
             "z_image_turbo", "flux2_klein_4b", "flux2_klein_9b", "qwen_image_2_1",
             "flux3_image_klein", "qwen_image_2_1_turbo", "krea_2_turbo",
+            "anima_turbo_v1_2", "anima_turbo_v1_2_gptaq",
         )
 
         // Case-sensitive like app storage (ext4). Pass ignoreCase where the
@@ -1257,4 +1295,54 @@ class ModelRepository private constructor(private val context: Context) {
             instance ?: ModelRepository(context.applicationContext).also { instance = it }
         }
     }
+}
+
+private fun createAnimaTurboModel(context: Context, baseUrl: String, gptaq: Boolean = false): Model {
+    // The GPTQ entry keeps the original id, so existing downloads, settings
+    // and history carry over.
+    val id = if (gptaq) "anima_turbo_v1_2_gptaq" else "anima_turbo_v1_2"
+    val convRot = DitEngine.usesConvRotWeights()
+    val packageFiles = if (gptaq) {
+        Model.ANIMA_TURBO_GPTAQ_PACKAGE_FILES
+    } else {
+        Model.ANIMA_TURBO_PACKAGE_FILES
+    }
+    val name = when {
+        !convRot -> "Anima Turbo v1.2"
+        gptaq -> "Anima Turbo v1.2 GPTAQ"
+        else -> "Anima Turbo v1.2 GPTQ"
+    }
+    val description = when {
+        !convRot -> R.string.anima_turbo_description
+        gptaq -> R.string.anima_turbo_gptaq_description
+        else -> R.string.anima_turbo_gptq_description
+    }
+    return Model(
+        id = id,
+        name = name,
+        description = context.getString(description),
+        baseUrl = baseUrl,
+        packageFiles = packageFiles,
+        generationSize = 1024,
+        // INT4 DiT ~1.2GB vs bf16 4.2GB, plus ~0.6GB text encoder and ~0.25GB VAE.
+        approximateSize = if (convRot) "2.1GB" else "5.1GB",
+        isDownloaded = Model.isDitPackageDownloaded(
+            context,
+            id,
+            "animadit",
+            packageFiles,
+        ),
+        codeDefaults = ModelConfig(
+            prompt = "masterpiece, best quality, 1girl, solo, smile, long hair, " +
+                "cherry blossoms, outdoors, looking at viewer,",
+            // Turbo is distilled for CFG 1, where the negative prompt is unused.
+            negativePrompt = "",
+            steps = 8f,
+            cfg = 1f,
+            scheduler = "euler",
+            denoiseStrength = 1f,
+        ),
+        runOnCpu = false,
+        ditKind = "animadit",
+    )
 }

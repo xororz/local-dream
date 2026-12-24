@@ -33,6 +33,9 @@ typedef enum {
   DIT_MODEL_FLUX2_KLEIN = 1,
   DIT_MODEL_QWEN_IMAGE_2_1 = 2,
   DIT_MODEL_KREA_2_TURBO = 4,
+  // Anima (Cosmos-Predict2 2B DiT + Qwen3 0.6B + LLM adapter). Not the QNN
+  // "anima" type: this one runs the safetensors/ConvRot weights in the engine.
+  DIT_MODEL_ANIMA = 5,
 } dit_model_kind;
 
 typedef struct {

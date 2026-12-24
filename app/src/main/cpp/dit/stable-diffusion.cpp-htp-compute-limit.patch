@@ -1,0 +1,64 @@
+diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
+index 3737dc7..863719d 100644
+--- a/src/core/ggml_runner.cpp
++++ b/src/core/ggml_runner.cpp
+@@ -1,4 +1,6 @@
+ #include <algorithm>
++#include <cstdlib>
++#include <cstring>
+ #include <map>
+ #include <utility>
+ 
+@@ -11,6 +13,27 @@
+ 
+ using namespace sd;
+ 
++namespace {
++
++// Optional ceiling, in MiB, on the compute buffer one graph segment may allocate on a Hexagon (HTP)
++// backend. The host sets it from LOCALDREAM_HTP_MAX_COMPUTE_MIB only where a device is known to
++// lose its DSP session above some size (v73 DiT at 1024px). Unset, 0 or unparsable means no limit,
++// so every other device and backend behaves exactly as before.
++size_t htp_compute_limit_bytes() {
++    const char* env = std::getenv("LOCALDREAM_HTP_MAX_COMPUTE_MIB");
++    if (env == nullptr || *env == '\0') {
++        return 0;
++    }
++    char* end                      = nullptr;
++    const unsigned long long limit = std::strtoull(env, &end, 10);
++    if (end == env) {
++        return 0;
++    }
++    return static_cast<size_t>(limit) * 1024 * 1024;
++}
++
++}  // namespace
++
+ void GGMLRunner::alloc_params_ctx() {
+     ggml_init_params params;
+     params.mem_size   = static_cast<size_t>(MAX_PARAMS_TENSOR_NUM * ggml_tensor_overhead());
+@@ -910,6 +933,24 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+         if (workspace_.scheduler() != nullptr) {
+             track_compute_buffer(workspace_.cpu_backend());
+         }
++        // Refuse a segment whose compute buffer is over the host-set HTP ceiling before it runs: on
++        // the affected device the DSP session is lost mid-run, and nothing after that can recover.
++        // "htp_compute_limit" is matched by the host (DitEngine) to report a specific error.
++        if (const size_t limit = htp_compute_limit_bytes(); limit > 0) {
++            for (const auto& size : measurement.buffers) {
++                const char* name = size.backend != nullptr ? ggml_backend_name(size.backend) : nullptr;
++                if (name == nullptr || std::strncmp(name, "HTP", 3) != 0) {
++                    continue;
++                }
++                const size_t bytes = workspace_.bytes(size.backend);
++                if (bytes > limit) {
++                    LOG_ERROR("%s htp_compute_limit: segment %zu/%zu (%s) needs a %.0f MiB compute buffer on %s, over the %.0f MiB limit (LOCALDREAM_HTP_MAX_COMPUTE_MIB)",
++                              get_desc().c_str(), index + 1, plan.segments.size(), segment.group_name.c_str(),
++                              bytes / (1024.0 * 1024.0), name, limit / (1024.0 * 1024.0));
++                    return fail_segment("compute buffer limit");
++                }
++            }
++        }
+         if (!ensure_capacity()) {
+             return fail_segment("allocated capacity check");
+         }

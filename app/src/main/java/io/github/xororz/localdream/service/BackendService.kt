@@ -91,7 +91,8 @@ class BackendService : Service() {
 
         // --type values served by the downloadable DiT engine.
         fun isDitBackend(backendType: String): Boolean = backendType == "zimage" ||
-            backendType == "klein" || backendType == "qwen21" || backendType == "krea2turbo"
+            backendType == "klein" || backendType == "qwen21" || backendType == "krea2turbo" ||
+            backendType == "animadit"
 
         // One reused dir, stamped with the SDK it holds. Per-file copying only
         // refreshes libs whose size changed, so an SDK bump would otherwise
@@ -533,6 +534,11 @@ class BackendService : Service() {
                 command += listOf("--lib_dir", ditEngineDir.absolutePath)
                 if (DitEngine.usesConvRotWeights() && File(modelsDir, DitEngine.CONVROT_DIT).isFile) {
                     command += "--dit_convrot"
+                    // ConvRot keeps the DiT resident (te=disk). The low-memory
+                    // toggle switches to all=disk so each stage is freed after use.
+                    if (preferences.getBoolean("dit_lowram", false)) {
+                        command += "--lowram"
+                    }
                 }
                 // The DiT engine lives in nativeLibraryDir, while the shared
                 // /upscale endpoint needs the extracted QNN runtime. Keep the

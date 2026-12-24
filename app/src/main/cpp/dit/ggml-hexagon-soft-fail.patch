@@ -1,0 +1,269 @@
+diff --git a/src/ggml-hexagon/ggml-hexagon.cpp b/src/ggml-hexagon/ggml-hexagon.cpp
+index 44389cf2..ee39ad86 100644
+--- a/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -147,6 +147,14 @@ static const char * status_to_str(uint32_t status) {
+     }
+ }
+ 
++// Below v75 (8 Gen 2, v73) a failed DSP queue or a DSP-reported error is returned to the caller
++// instead of aborting the process, so the host app can report it and stay alive. v75+ keeps the
++// upstream abort: this only widens what v73 survives. Resolved lazily because opt_arch is read
++// from the device after the options above are initialised.
++static inline bool ggml_hexagon_soft_fail() {
++    return opt_arch > 0 && opt_arch < 75;
++}
++
+ // ** debug helpers
+ 
+ static void ggml_hexagon_dump_op_exec(const std::string &sess_name, const htp_opnode & node, const uint32_t req_flags) {
+@@ -460,6 +468,11 @@ struct ggml_hexagon_session {
+     std::atomic<uint64_t> batch_rsp_seq{0};
+     std::atomic<uint32_t> last_error{HTP_STATUS_OK};
+ 
++    // Host-side only, not part of the DSP ABI. Set (only where ggml_hexagon_soft_fail()) once the
++    // dspqueue to the DSP can no longer be read or written. Everything that would wait on the DSP
++    // returns instead, and last_error is raised so graph_compute reports GGML_STATUS_FAILED.
++    std::atomic<bool>     lost{false};
++
+     uint64_t                cached_uid = 0;
+     std::vector<htp_opnode> cached_nodes;
+ 
+@@ -498,6 +511,7 @@ struct ggml_hexagon_session {
+     void flush_batch(size_t min_ops = 1);
+     void flush_peers();
+     void flush_pending(bool all = true);
++    void mark_lost(const char * what, int err) noexcept;
+ 
+     bool clone_buffer(const ggml_hexagon_shared_buffer*);
+     void release_buffer(const ggml_hexagon_shared_buffer*);
+@@ -3342,6 +3356,26 @@ void ggml_hexagon_session::flush_async() {
+     flush_batch();
+ }
+ 
++// The dspqueue is unusable (read/write failed with something other than a timeout). The DSP side
++// is gone or wedged, so no response will ever arrive: stop waiting for outstanding batches and make
++// every later call fail fast. Only reached where ggml_hexagon_soft_fail().
++void ggml_hexagon_session::mark_lost(const char * what, int err) noexcept {
++    if (!this->lost.exchange(true)) {
++        GGML_LOG_ERROR("ggml-hex: %s session lost: %s failed: 0x%08x (%d); the DSP queue is unusable, "
++                       "this session cannot run further graphs (possible cause: DSP out of memory for "
++                       "this resolution/prompt length)\n",
++                       this->c_name(), what, (unsigned) err, err);
++    }
++    this->last_error = HTP_STATUS_INTERNAL_ERR;
++    for (auto & sub : this->mdev.sessions) {
++        sub->lost       = true;
++        sub->last_error = HTP_STATUS_INTERNAL_ERR;
++        sub->batch_rsp_seq = sub->batch_req_seq.load();
++    }
++    // Nothing will answer the outstanding batches; drop their bookkeeping so waits terminate.
++    this->batch_rsp_seq = this->batch_req_seq.load();
++}
++
+ void ggml_hexagon_session::flush_pending(bool all) {
+     for (auto & sub : this->mdev.sessions) {
+         sub->flush_pending(all);
+@@ -3350,6 +3384,10 @@ void ggml_hexagon_session::flush_pending(bool all) {
+         }
+     }
+ 
++    if (this->lost) {
++        return;
++    }
++
+     while (this->batch_rsp_seq < this->batch_req_seq) {
+         struct htp_opbatch_rsp rsp;
+         uint32_t               rsp_size;
+@@ -3367,11 +3405,20 @@ void ggml_hexagon_session::flush_pending(bool all) {
+         }
+ 
+         if (err != 0) {
++            if (ggml_hexagon_soft_fail()) {
++                this->mark_lost("dspqueue_read", err);
++                return;
++            }
+             GGML_ABORT("ggml-hex: dspqueue_read failed: 0x%08x\n", (unsigned) err);
+         }
+ 
+         // Basic sanity checks
+         if (rsp_size != sizeof(rsp) || n_dbufs != 1) {
++            if (ggml_hexagon_soft_fail()) {
++                GGML_LOG_ERROR("ggml-hex: %s dspcall : bad response : size %u dspbufs %u\n", this->c_name(), rsp_size, n_dbufs);
++                this->mark_lost("dspqueue_read (bad response)", -1);
++                return;
++            }
+             GGML_ABORT("ggml-hex: %s dspcall : bad response : size %u dspbufs %u\n", this->c_name(), rsp_size, n_dbufs);
+         }
+ 
+@@ -3400,6 +3447,12 @@ void ggml_hexagon_session::flush_sync(bool all) {
+ void ggml_hexagon_session::flush_batch(size_t min_ops) {
+     if (op_batch->n_ops < min_ops) { return; }
+ 
++    if (this->lost) {
++        // Nothing can run any more; discard the batch so callers do not grow it without bound.
++        op_batch->reset();
++        return;
++    }
++
+     op_batch->sort_buffers();
+ 
+     htp_opbatch_req req {};
+@@ -3411,6 +3464,11 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
+ 
+     if (!op_queue->push(req, dbuf, op_batch, seq)) {
+         flush_pending(false);
++        if (this->lost) {
++            // Waiting for a free slot is what exposed the dead queue; nothing left to send to.
++            op_batch->reset();
++            return;
++        }
+         op_queue->push(req, dbuf, op_batch, seq);
+     }
+ 
+@@ -3430,6 +3488,11 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
+ 
+         int err = dspqueue_write(sub->queue, 0, 1, &sub_dbuf, sizeof(sub_req), (const uint8_t*) &sub_req, DSPQUEUE_TIMEOUT);
+         if (err != 0) {
++            if (ggml_hexagon_soft_fail()) {
++                this->mark_lost("dspqueue_write (sub-session)", err);
++                op_batch->reset();
++                return;
++            }
+             GGML_ABORT("ggml-hex: %s dspqueue_write failed: 0x%08x\n", sub->c_name(), (unsigned) err);
+         }
+     }
+@@ -3438,6 +3501,11 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
+ 
+     int err = dspqueue_write(this->queue, 0, 1, &dbuf, sizeof(req), (const uint8_t*) &req, DSPQUEUE_TIMEOUT);
+     if (err != 0) {
++        if (ggml_hexagon_soft_fail()) {
++            this->mark_lost("dspqueue_write", err);
++            op_batch->reset();
++            return;
++        }
+         GGML_ABORT("ggml-hex: %s dspqueue_write failed: 0x%08x\n", this->c_name(), (unsigned) err);
+     }
+ 
+@@ -3445,6 +3513,10 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
+ }
+ 
+ void ggml_hexagon_session::enqueue_op(const htp_opnode & node) {
++    if (this->lost) {
++        return;
++    }
++
+     auto clone_tensor_buffer = [this](const ggml_tensor * t) {
+         if (t && t->buffer && ggml_backend_buffer_is_hexagon(t->buffer)) {
+             auto sbuf = static_cast<const ggml_hexagon_shared_buffer *>(t->buffer->context);
+@@ -4038,7 +4110,12 @@ void ggml_hexagon_session::release() noexcept(true) {
+         // Stop dspqueue/opbatch processing
+         err = htp_iface_stop(this->handle);
+         if (err != 0) {
+-            GGML_ABORT("ggml-hex: htp_iface_stop failed: 0x%08x\n", (unsigned) err);
++            if (this->lost) {
++                // The DSP side is already gone; a failing stop is expected here.
++                GGML_LOG_ERROR("ggml-hex: %s htp_iface_stop failed on a lost session: 0x%08x\n", this->c_name(), (unsigned) err);
++            } else {
++                GGML_ABORT("ggml-hex: htp_iface_stop failed: 0x%08x\n", (unsigned) err);
++            }
+         }
+     }
+ 
+@@ -4076,7 +4153,11 @@ void ggml_hexagon_session::release() noexcept(true) {
+     if (this->valid_queue) {
+         err = dspqueue_close(queue);
+         if (err != 0) {
+-            GGML_ABORT("ggml-hex: dspqueue_close failed: 0x%08x\n", (unsigned) err);
++            if (this->lost) {
++                GGML_LOG_ERROR("ggml-hex: %s dspqueue_close failed on a lost session: 0x%08x\n", this->c_name(), (unsigned) err);
++            } else {
++                GGML_ABORT("ggml-hex: dspqueue_close failed: 0x%08x\n", (unsigned) err);
++            }
+         }
+     }
+ 
+@@ -6567,6 +6648,12 @@ static void ggml_backend_hexagon_synchronize(ggml_backend_t backend) {
+     // Wait until all pending ops complete
+     sess->flush_sync();
+     if (sess->last_error > HTP_STATUS_OK) {
++        if (ggml_hexagon_soft_fail()) {
++            // graph_compute may already have returned success. DitEngine checks
++            // the sticky session error before handing an image to the caller.
++            GGML_LOG_ERROR("ggml-hex: %s synchronize failed : dsp-error %s\n", sess->c_name(), status_to_str(sess->last_error));
++            return;
++        }
+         GGML_ABORT("ggml-hex: %s synchronize failed : dsp-error %s\n", sess->c_name(), status_to_str(sess->last_error));
+     }
+ }
+@@ -6951,11 +7038,22 @@ static void ggml_hexagon_event_synchronize(ggml_backend_dev_t dev, ggml_hexagon_
+         if ((int32_t)(fence[0].load(std::memory_order_acquire) - hex_event->seq) >= 0) {
+             uint32_t status = fence[1].load(std::memory_order_acquire);
+             if (status > HTP_STATUS_OK) {
++                if (ggml_hexagon_soft_fail()) {
++                    GGML_LOG_ERROR("ggml-hex: %s event-synchronize failed : dsp-error %s\n",
++                                   hex_event->sess->c_name(), status_to_str(status));
++                    hex_event->sess->last_error = status;
++                    break;
++                }
+                 GGML_ABORT("ggml-hex: %s event-synchronize failed : dsp-error %s\n",
+                            hex_event->sess->c_name(), status_to_str(status));
+             }
+             break;
+         }
++        // A lost session never signals its fences again: do not spin on one.
++        if (hex_event->sess->lost) {
++            GGML_LOG_ERROR("ggml-hex: %s event-synchronize abandoned : session lost\n", hex_event->sess->c_name());
++            break;
++        }
+         std::this_thread::yield();
+     }
+ }
+@@ -7025,6 +7123,11 @@ static void ggml_backend_hexagon_get_tensor_async(ggml_backend_t backend, const
+                 sess->c_name(), tensor->name, data, offset, size, tensor->buffer ? (int) tensor->buffer->usage : -1);
+     sess->flush_sync();
+     if (sess->last_error > HTP_STATUS_OK) {
++        if (ggml_hexagon_soft_fail()) {
++            // The data is not valid; the failed graph_compute / synchronize already told the caller.
++            GGML_LOG_ERROR("ggml-hex: %s get-tensor-async skipped : dsp-error %s\n", sess->c_name(), status_to_str(sess->last_error));
++            return;
++        }
+         GGML_ABORT("ggml-hex: %s get-tensor-async failed : dsp-error %s\n", sess->c_name(), status_to_str(sess->last_error));
+     }
+     ggml_backend_tensor_get(tensor, data, offset, size);
+@@ -7057,6 +7160,10 @@ static void ggml_backend_hexagon_get_tensor_2d_async(ggml_backend_t backend,
+                 sess->c_name(), tensor->name, data, offset, size, n_copies, stride_tensor, stride_data, tensor->buffer ? (int) tensor->buffer->usage : -1);
+     sess->flush_sync();
+     if (sess->last_error > HTP_STATUS_OK) {
++        if (ggml_hexagon_soft_fail()) {
++            GGML_LOG_ERROR("ggml-hex: %s get-tensor-2d-async skipped : dsp-error %s\n", sess->c_name(), status_to_str(sess->last_error));
++            return;
++        }
+         GGML_ABORT("ggml-hex: %s get-tensor-2d-async failed : dsp-error %s\n", sess->c_name(), status_to_str(sess->last_error));
+     }
+     ggml_backend_tensor_get_2d(tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+@@ -7700,6 +7807,14 @@ static bool ggml_backend_hexagon_comm_allreduce_tensor(void * comm_ctx_v, struct
+     return true;
+ }
+ 
++// A failed DSP response also leaves last_error set until the session is recreated.
++// Do not create a session just to check it.
++static bool ggml_backend_hexagon_dev_session_lost(ggml_backend_dev_t dev) {
++    auto * dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
++    return ggml_hexagon_soft_fail() && dev_ctx->sess &&
++           (dev_ctx->sess->lost || dev_ctx->sess->last_error > HTP_STATUS_OK);
++}
++
+ static ggml_backend_buffer_type_t ggml_backend_hexagon_split_buffer_type(int main_device, const float * tensor_split) {
+     GGML_UNUSED(tensor_split);
+     auto reg = ggml_backend_hexagon_reg();
+@@ -7737,6 +7852,9 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
+     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
+         return (void *) ggml_backend_hexagon_split_buffer_type;
+     }
++    if (strcmp(name, "ggml_backend_hexagon_dev_session_lost") == 0) {
++        return (void *) ggml_backend_hexagon_dev_session_lost;
++    }
+     if (strcmp(name, "ggml_backend_comm_init") == 0) {
+         return (void *) ggml_backend_hexagon_comm_init;
+     }

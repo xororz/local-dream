@@ -292,6 +292,7 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
     var showEmbeddingManagerDialog by remember { mutableStateOf(false) }
     var showCustomModelDialog by remember { mutableStateOf(false) }
     var showCustomNpuModelDialog by remember { mutableStateOf(false) }
+    var showCustomDitModelDialog by remember { mutableStateOf(false) }
     var isConverting by remember { mutableStateOf(false) }
     var conversionProgress by remember { mutableStateOf("") }
     var extractByteProgress by remember { mutableStateOf<ExtractByteProgress?>(null) }
@@ -737,6 +738,49 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
         )
     }
 
+    if (showCustomDitModelDialog) {
+        CustomDitModelDialog(
+            context,
+            onDismiss = { showCustomDitModelDialog = false },
+            onModelAdded = { request ->
+                showCustomDitModelDialog = false
+                scope.launch {
+                    importDitModel(
+                        context = context,
+                        request = request,
+                        onProgress = { progress ->
+                            conversionProgress = progress
+                        },
+                        onByteProgress = { copied, total, fraction ->
+                            extractByteProgress = ExtractByteProgress(copied, total, fraction)
+                        },
+                        onStart = {
+                            extractByteProgress = null
+                            isConverting = true
+                        },
+                        onSuccess = {
+                            isConverting = false
+                            extractByteProgress = null
+                            scope.launch {
+                                modelRepository.refreshAllModels()
+                                snackbarHostState.showSnackbar(msgNpuModelAddedSuccess)
+                            }
+                        },
+                        onError = { error ->
+                            isConverting = false
+                            extractByteProgress = null
+                            scope.launch {
+                                snackbarHostState.showSnackbar(
+                                    msgNpuModelAddFailed.format(error),
+                                )
+                            }
+                        },
+                    )
+                }
+            },
+        )
+    }
+
     if (showDeleteConfirm && selectedModels.isNotEmpty()) {
         DeleteConfirmDialog(
             selectedCount = selectedModels.size,
@@ -1066,6 +1110,17 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                                 label = stringResource(R.string.add_custom_npu_model),
                                 accent = true,
                                 onClick = { showCustomNpuModelDialog = true },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+
+                    if (page == 2 && !remoteActive && DitEngine.isSupportedDevice()) {
+                        item {
+                            AddModelOutlinedCard(
+                                label = stringResource(R.string.add_custom_dit_model),
+                                accent = true,
+                                onClick = { showCustomDitModelDialog = true },
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
@@ -1538,6 +1593,11 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                                         preferences.getBoolean("anima_seq_dit", false),
                                     )
                                 }
+                                var ditLowRam by remember {
+                                    mutableStateOf(
+                                        preferences.getBoolean("dit_lowram", false),
+                                    )
+                                }
 
                                 SwitchSettingRow(
                                     title = "img2img",
@@ -1793,6 +1853,22 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                                             },
                                         )
                                     }
+                                }
+                                // Only ConvRot devices (8 Gen 2 / 8 Gen 3) keep the DiT
+                                // resident; elsewhere every stage is already freed after use.
+                                if (DitEngine.usesConvRotWeights()) {
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                    )
+                                    SwitchSettingRow(
+                                        title = stringResource(R.string.dit_lowram),
+                                        description = stringResource(R.string.dit_lowram_hint),
+                                        checked = ditLowRam,
+                                        onCheckedChange = {
+                                            ditLowRam = it
+                                            preferences.edit { putBoolean("dit_lowram", it) }
+                                        },
+                                    )
                                 }
                                 HorizontalDivider(
                                     modifier = Modifier.padding(horizontal = 16.dp),
@@ -3694,7 +3770,7 @@ suspend fun convertCustomModel(
     }
 }
 
-private fun getFileNameFromUri(context: Context, uri: Uri): String? = try {
+internal fun getFileNameFromUri(context: Context, uri: Uri): String? = try {
     when (uri.scheme) {
         "content" -> {
             context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
