@@ -716,8 +716,8 @@ class ModelRepository private constructor(private val context: Context) {
                 add(createKrea2TurboModel())
                 // Only ConvRot devices have two weight sets; newer ones read the
                 // same bf16 file for both, so they get a single entry.
-                if (DitEngine.usesConvRotWeights()) add(createAnimaTurboModel(gptaq = true))
-                add(createAnimaTurboModel())
+                if (DitEngine.usesConvRotWeights()) add(createAnimaTurboModel(context, baseUrl, gptaq = true))
+                add(createAnimaTurboModel(context, baseUrl))
             }
             if (isSdxlCapableSoc(getDeviceSoc())) {
                 add(createIllustriousV16Model())
@@ -905,56 +905,6 @@ class ModelRepository private constructor(private val context: Context) {
             ),
             runOnCpu = false,
             ditKind = "krea2turbo",
-        )
-    }
-
-    private fun createAnimaTurboModel(gptaq: Boolean = false): Model {
-        // The GPTQ entry keeps the original id, so existing downloads, settings
-        // and history carry over.
-        val id = if (gptaq) "anima_turbo_v1_2_gptaq" else "anima_turbo_v1_2"
-        val convRot = DitEngine.usesConvRotWeights()
-        val packageFiles = if (gptaq) {
-            Model.ANIMA_TURBO_GPTAQ_PACKAGE_FILES
-        } else {
-            Model.ANIMA_TURBO_PACKAGE_FILES
-        }
-        val name = when {
-            !convRot -> "Anima Turbo v1.2"
-            gptaq -> "Anima Turbo v1.2 GPTAQ"
-            else -> "Anima Turbo v1.2 GPTQ"
-        }
-        val description = when {
-            !convRot -> R.string.anima_turbo_description
-            gptaq -> R.string.anima_turbo_gptaq_description
-            else -> R.string.anima_turbo_gptq_description
-        }
-        return Model(
-            id = id,
-            name = name,
-            description = context.getString(description),
-            baseUrl = baseUrl,
-            packageFiles = packageFiles,
-            generationSize = 1024,
-            // INT4 DiT ~1.2GB vs bf16 4.2GB, plus ~0.6GB text encoder and ~0.25GB VAE.
-            approximateSize = if (convRot) "2.1GB" else "5.1GB",
-            isDownloaded = Model.isDitPackageDownloaded(
-                context,
-                id,
-                "animadit",
-                packageFiles,
-            ),
-            codeDefaults = ModelConfig(
-                prompt = "masterpiece, best quality, 1girl, solo, smile, long hair, " +
-                    "cherry blossoms, outdoors, looking at viewer,",
-                // Turbo is distilled for CFG 1, where the negative prompt is unused.
-                negativePrompt = "",
-                steps = 8f,
-                cfg = 1f,
-                scheduler = "euler",
-                denoiseStrength = 1f,
-            ),
-            runOnCpu = false,
-            ditKind = "animadit",
         )
     }
 
@@ -1345,4 +1295,54 @@ class ModelRepository private constructor(private val context: Context) {
             instance ?: ModelRepository(context.applicationContext).also { instance = it }
         }
     }
+}
+
+private fun createAnimaTurboModel(context: Context, baseUrl: String, gptaq: Boolean = false): Model {
+    // The GPTQ entry keeps the original id, so existing downloads, settings
+    // and history carry over.
+    val id = if (gptaq) "anima_turbo_v1_2_gptaq" else "anima_turbo_v1_2"
+    val convRot = DitEngine.usesConvRotWeights()
+    val packageFiles = if (gptaq) {
+        Model.ANIMA_TURBO_GPTAQ_PACKAGE_FILES
+    } else {
+        Model.ANIMA_TURBO_PACKAGE_FILES
+    }
+    val name = when {
+        !convRot -> "Anima Turbo v1.2"
+        gptaq -> "Anima Turbo v1.2 GPTAQ"
+        else -> "Anima Turbo v1.2 GPTQ"
+    }
+    val description = when {
+        !convRot -> R.string.anima_turbo_description
+        gptaq -> R.string.anima_turbo_gptaq_description
+        else -> R.string.anima_turbo_gptq_description
+    }
+    return Model(
+        id = id,
+        name = name,
+        description = context.getString(description),
+        baseUrl = baseUrl,
+        packageFiles = packageFiles,
+        generationSize = 1024,
+        // INT4 DiT ~1.2GB vs bf16 4.2GB, plus ~0.6GB text encoder and ~0.25GB VAE.
+        approximateSize = if (convRot) "2.1GB" else "5.1GB",
+        isDownloaded = Model.isDitPackageDownloaded(
+            context,
+            id,
+            "animadit",
+            packageFiles,
+        ),
+        codeDefaults = ModelConfig(
+            prompt = "masterpiece, best quality, 1girl, solo, smile, long hair, " +
+                "cherry blossoms, outdoors, looking at viewer,",
+            // Turbo is distilled for CFG 1, where the negative prompt is unused.
+            negativePrompt = "",
+            steps = 8f,
+            cfg = 1f,
+            scheduler = "euler",
+            denoiseStrength = 1f,
+        ),
+        runOnCpu = false,
+        ditKind = "animadit",
+    )
 }
