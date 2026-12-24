@@ -56,6 +56,7 @@ import io.github.xororz.localdream.service.ModelDownloadService
 import io.github.xororz.localdream.ui.components.BlockingProgressOverlay
 import io.github.xororz.localdream.ui.components.SmoothCircularWavyProgressIndicator
 import io.github.xororz.localdream.ui.theme.Motion
+import io.github.xororz.localdream.utils.LocalNetworkPermission
 import io.github.xororz.localdream.utils.UPSCALER_NATIVE_SCALE
 import io.github.xororz.localdream.utils.performUpscale
 import io.github.xororz.localdream.utils.saveImage
@@ -118,6 +119,8 @@ fun UpscaleScreen(navController: NavController, modifier: Modifier = Modifier) {
     val msgImageResolutionTooLarge = stringResource(R.string.image_resolution_too_large)
     val msgFailedToLoadImage = stringResource(R.string.failed_to_load_image)
     val msgImageSaved = stringResource(R.string.image_saved)
+    val msgLocalNetworkPermission =
+        stringResource(R.string.remote_local_network_permission_required)
     val msgDownloadDone = stringResource(R.string.download_done)
     val msgErrorDownloadFailed = stringResource(R.string.error_download_failed)
     val msgUpscaleFailed = stringResource(R.string.upscale_failed)
@@ -187,8 +190,18 @@ fun UpscaleScreen(navController: NavController, modifier: Modifier = Modifier) {
                     return@launch
                 }
 
-                val listenOnAll = context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
-                    .getBoolean("listen_on_all_addresses", false)
+                val listenOnAllRequested = context.getSharedPreferences(
+                    "app_prefs",
+                    Context.MODE_PRIVATE,
+                ).getBoolean("listen_on_all_addresses", false)
+                val listenOnAll = listenOnAllRequested &&
+                    LocalNetworkPermission.isGranted(context)
+                if (listenOnAllRequested && !listenOnAll) {
+                    Log.w(
+                        "UpscaleScreen",
+                        "LAN listen requested without permission; binding localhost only",
+                    )
+                }
                 var command = listOf(
                     executableFile.absolutePath,
                     "--upscaler_mode",
@@ -323,19 +336,24 @@ fun UpscaleScreen(navController: NavController, modifier: Modifier = Modifier) {
             }
         }
         if (isRemote) {
-            // Process recreation lands here before the list screen's catalog
-            // refresh; without it the upscaler list (and paths) stay empty.
-            if (remoteRepository.upscalerPaths.isEmpty()) {
-                remoteRepository.refresh()
-            }
-            remoteClient?.let { client ->
-                client.selectModel(RemoteProtocol.UPSCALER_MODEL_ID, 512, 512)
-                // Wait until the host's upscaler process answers /health so an
-                // immediate upscale doesn't hit a connection refused. Bounded;
-                // on timeout the upscale itself will surface the error.
-                repeat(30) {
-                    if (client.checkGenerationHealth()) return@let
-                    delay(1000)
+            if (!LocalNetworkPermission.isGranted(context)) {
+                remoteRepository.markPermissionRequired()
+                errorMessage = msgLocalNetworkPermission
+            } else {
+                // Process recreation lands here before the list screen's catalog
+                // refresh; without it the upscaler list (and paths) stay empty.
+                if (remoteRepository.upscalerPaths.isEmpty()) {
+                    remoteRepository.refresh()
+                }
+                remoteClient?.let { client ->
+                    client.selectModel(RemoteProtocol.UPSCALER_MODEL_ID, 512, 512)
+                    // Wait until the host's upscaler process answers /health so an
+                    // immediate upscale doesn't hit a connection refused. Bounded;
+                    // on timeout the upscale itself will surface the error.
+                    repeat(30) {
+                        if (client.checkGenerationHealth()) return@let
+                        delay(1000)
+                    }
                 }
             }
         } else {
@@ -765,6 +783,11 @@ fun UpscaleScreen(navController: NavController, modifier: Modifier = Modifier) {
 
                     val targetScale = tempSelectedScale
                     selectedBitmap?.let { bitmap ->
+                        if (isRemote && !LocalNetworkPermission.isGranted(context)) {
+                            remoteRepository.markPermissionRequired()
+                            errorMessage = msgLocalNetworkPermission
+                            return@let
+                        }
                         tileProgress = null
                         currentLog = ""
                         isUpscaling = true

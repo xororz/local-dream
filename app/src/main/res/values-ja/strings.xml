@@ -482,6 +482,8 @@
     <string name="remote_host_notify">Local Dream はローカルネットワークから操作できます</string>
     <string name="remote_screen_shield">黒画面（動作を維持）</string>
     <string name="remote_screen_shield_exit">タップで戻る</string>
+    <string name="remote_local_network_permission_required">Android 17 以降でデバイスリンクを使うにはローカルネットワークの権限が必要です。アプリ設定で「付近のデバイス」/ローカルネットワークへのアクセスを許可してください。</string>
+    <string name="open_settings">設定を開く</string>
     <string name="ultrafix_import_action">ローカル画像を読み込む</string>
     <string name="ultrafix_import_title">UltraFix 用画像を読み込む</string>
     <string name="ultrafix_import_requirement">長辺は最大 %1$d。UltraFix には長辺 1024 超かつ短辺 %2$d 以上が必要です。小さい画像は読み込み後にアップスケールできます。</string>

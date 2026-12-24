@@ -492,6 +492,8 @@
     <string name="remote_host_notify">Local Dream can be controlled from your local network</string>
     <string name="remote_screen_shield">Black screen (stay awake)</string>
     <string name="remote_screen_shield_exit">Tap to exit</string>
+    <string name="remote_local_network_permission_required">Local network permission is required to use Device link on Android 17 and newer. Allow Nearby devices / local network access in app settings.</string>
+    <string name="open_settings">Open settings</string>
     <string name="ultrafix_import_action">Import local image</string>
     <string name="ultrafix_import_title">Import image for UltraFix</string>
     <string name="ultrafix_import_requirement">Long side up to %1$d. UltraFix needs the long side above 1024 and the short side at least %2$d; smaller imports can be upscaled first.</string>

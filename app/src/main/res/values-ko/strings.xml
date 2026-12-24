@@ -482,6 +482,8 @@
     <string name="remote_host_notify">Local Dream을 로컬 네트워크에서 제어할 수 있습니다</string>
     <string name="remote_screen_shield">검은 화면(계속 실행)</string>
     <string name="remote_screen_shield_exit">탭하여 종료</string>
+    <string name="remote_local_network_permission_required">Android 17 이상에서 기기 연결을 사용하려면 로컬 네트워크 권한이 필요합니다. 앱 설정에서 주변 기기/로컬 네트워크 접근을 허용하세요.</string>
+    <string name="open_settings">설정 열기</string>
     <string name="ultrafix_import_action">로컬 이미지 가져오기</string>
     <string name="ultrafix_import_title">UltraFix용 이미지 가져오기</string>
     <string name="ultrafix_import_requirement">긴 변 최대 %1$d. UltraFix에는 긴 변 1024 초과, 짧은 변 %2$d 이상이 필요합니다. 작은 이미지는 가져온 후 업스케일할 수 있습니다.</string>

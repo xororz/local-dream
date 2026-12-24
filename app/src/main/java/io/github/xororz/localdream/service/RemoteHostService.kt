@@ -25,6 +25,7 @@ import io.github.xororz.localdream.remote.RemoteModelDefaults
 import io.github.xororz.localdream.remote.RemoteModelInfo
 import io.github.xororz.localdream.remote.RemoteProtocol
 import io.github.xororz.localdream.remote.RemoteUpscalerInfo
+import io.github.xororz.localdream.utils.LocalNetworkPermission
 import java.io.File
 import java.io.IOException
 import java.net.Inet4Address
@@ -67,12 +68,20 @@ class RemoteHostService : Service() {
             return START_NOT_STICKY
         }
 
+        if (!LocalNetworkPermission.isGranted(this)) {
+            Log.w(TAG, "local network permission not granted; refusing host mode")
+            updateState(running = false)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
         startForeground(NOTIFICATION_ID, createNotification())
 
         if (server == null) {
             val newServer = RemoteHostServer(
                 port = RemoteProtocol.CONTROL_PORT,
                 handler = ApiHandler(),
+                canListen = { LocalNetworkPermission.isGranted(this) },
             )
             try {
                 newServer.start()
@@ -163,6 +172,12 @@ class RemoteHostService : Service() {
         }
 
         override fun select(body: JSONObject): RemoteHostServer.Response {
+            if (!LocalNetworkPermission.isGranted(this@RemoteHostService)) {
+                return RemoteHostServer.Response(
+                    403,
+                    JSONObject().put("error", "local network permission required"),
+                )
+            }
             val modelId = body.optString("model_id")
             val width = body.optInt("width", 512)
             val height = body.optInt("height", 512)
@@ -369,10 +384,12 @@ class RemoteHostService : Service() {
             StateHolder._isRunning.value = running
         }
 
-        fun start(context: Context) {
+        fun start(context: Context): Boolean {
+            if (!LocalNetworkPermission.isGranted(context)) return false
             context.startForegroundService(
                 Intent(context, RemoteHostService::class.java),
             )
+            return true
         }
 
         fun stop(context: Context) {

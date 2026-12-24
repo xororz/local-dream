@@ -165,6 +165,7 @@ import io.github.xororz.localdream.ui.components.SmoothLinearWavyProgressIndicat
 import io.github.xororz.localdream.ui.components.ZoomableImageOverlay
 import io.github.xororz.localdream.ui.theme.Motion
 import io.github.xororz.localdream.utils.ImportedParams
+import io.github.xororz.localdream.utils.LocalNetworkPermission
 import io.github.xororz.localdream.utils.LogCapture
 import io.github.xororz.localdream.utils.ParamShare
 import io.github.xororz.localdream.utils.ParamShareField
@@ -241,6 +242,8 @@ fun ModelRunScreen(
     val msgImageLoadFailed = stringResource(R.string.image_load_failed)
     val msgGenerationInterrupted = stringResource(R.string.generation_interrupted)
     val msgRemoteSelectFailed = stringResource(R.string.remote_select_failed)
+    val msgRemotePermissionRequired =
+        stringResource(R.string.remote_local_network_permission_required)
     // Reaches the screen with the repository already loaded on the normal
     // navigation path; resolves asynchronously after process recreation.
     val model = if (isRemote) {
@@ -380,8 +383,12 @@ fun ModelRunScreen(
             // After process recreation the remote catalog is empty; re-fetch it
             // from the saved host so the model resolves again.
             remoteRepository.restore()
-            if (remoteRepository.models.isEmpty()) {
-                remoteRepository.refresh()
+            if (LocalNetworkPermission.isGranted(context)) {
+                if (remoteRepository.models.isEmpty()) {
+                    remoteRepository.refresh()
+                }
+            } else {
+                remoteRepository.markPermissionRequired()
             }
             if (remoteRepository.models.none { it.id == modelId }) {
                 // Host unreachable or the model is gone from it: drop the
@@ -709,8 +716,17 @@ fun ModelRunScreen(
     promptField.onTextCommitted = { saveAllFields() }
     negativePromptField.onTextCommitted = { saveAllFields() }
 
-    PromptTokenCountEffect(promptField, backendReady = backendReady, backendHost = backendHost)
-    PromptTokenCountEffect(negativePromptField, backendReady = backendReady, backendHost = backendHost)
+    val remoteLanAllowed = !isRemote || LocalNetworkPermission.isGranted(context)
+    PromptTokenCountEffect(
+        promptField,
+        backendReady = backendReady && remoteLanAllowed,
+        backendHost = backendHost,
+    )
+    PromptTokenCountEffect(
+        negativePromptField,
+        backendReady = backendReady && remoteLanAllowed,
+        backendHost = backendHost,
+    )
 
     val onBatchCountsChange = remember {
         { value: Float ->
@@ -1471,13 +1487,19 @@ fun ModelRunScreen(
                 // then kick off the health check (via the restart trigger):
                 // polling in parallel could see the host still Ready on a
                 // previous selection.
-                val ok = remoteClient?.selectModel(modelId, currentWidth, currentHeight)
-                    ?: false
-                if (ok) {
-                    backendRestartTrigger++
-                } else {
+                if (!LocalNetworkPermission.isGranted(context)) {
+                    remoteRepository.markPermissionRequired()
                     isCheckingBackend = false
-                    errorMessage = msgRemoteSelectFailed
+                    errorMessage = msgRemotePermissionRequired
+                } else {
+                    val ok = remoteClient?.selectModel(modelId, currentWidth, currentHeight)
+                        ?: false
+                    if (ok) {
+                        backendRestartTrigger++
+                    } else {
+                        isCheckingBackend = false
+                        errorMessage = msgRemoteSelectFailed
+                    }
                 }
             } else {
                 // Always declare the target; BackendService reconciles idempotently
@@ -1766,18 +1788,24 @@ fun ModelRunScreen(
                         // select is safe.
                         isCheckingBackend = true
                         backendReady = false
-                        scope.launch {
-                            val ok = remoteClient?.selectModel(
-                                modelId,
-                                resolution.width,
-                                resolution.height,
-                            ) ?: false
-                            if (!ok) {
-                                isCheckingBackend = false
-                                errorMessage = msgRemoteSelectFailed
+                        if (!LocalNetworkPermission.isGranted(context)) {
+                            remoteRepository.markPermissionRequired()
+                            isCheckingBackend = false
+                            errorMessage = msgRemotePermissionRequired
+                        } else {
+                            scope.launch {
+                                val ok = remoteClient?.selectModel(
+                                    modelId,
+                                    resolution.width,
+                                    resolution.height,
+                                ) ?: false
+                                if (!ok) {
+                                    isCheckingBackend = false
+                                    errorMessage = msgRemoteSelectFailed
+                                }
                             }
+                            backendRestartTrigger++
                         }
-                        backendRestartTrigger++
                     } else {
                         model?.let { m ->
                             val serviceIntent =
@@ -1860,6 +1888,12 @@ fun ModelRunScreen(
     // resolution can never be mistaken for ready.
     suspend fun awaitBackendReady() {
         if (isRemote) {
+            if (!LocalNetworkPermission.isGranted(context)) {
+                remoteRepository.markPermissionRequired()
+                isCheckingBackend = false
+                errorMessage = msgRemotePermissionRequired
+                return
+            }
             val client = remoteClient
             if (client == null) {
                 isCheckingBackend = false
@@ -2187,6 +2221,11 @@ fun ModelRunScreen(
 
                         Button(
                             onClick = {
+                                if (isRemote && !LocalNetworkPermission.isGranted(context)) {
+                                    remoteRepository.markPermissionRequired()
+                                    errorMessage = msgRemotePermissionRequired
+                                    return@Button
+                                }
                                 focusManager.clearFocus()
                                 pendingUltrafix = false
                                 Log.d(
@@ -2861,11 +2900,31 @@ fun ModelRunScreen(
                         .padding(paddingValues),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = stringResource(R.string.remote_banner_offline),
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text(
+                            text = if (remoteRepository.permissionRequired) {
+                                msgRemotePermissionRequired
+                            } else {
+                                stringResource(R.string.remote_banner_offline)
+                            },
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (remoteRepository.permissionRequired) {
+                            Button(
+                                onClick = {
+                                    context.startActivity(
+                                        LocalNetworkPermission.settingsIntent(context),
+                                    )
+                                },
+                            ) {
+                                Text(stringResource(R.string.open_settings))
+                            }
+                        }
+                    }
                 }
             }
             if (model != null) {

@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.graphics.createBitmap
 import io.github.xororz.localdream.R
 import io.github.xororz.localdream.utils.Http
+import io.github.xororz.localdream.utils.LocalNetworkPermission
 import java.io.BufferedReader
 import java.io.File
 import java.io.IOException
@@ -160,6 +161,14 @@ class BackgroundGenerationService : Service() {
         // Backend to talk to: the local backend by default, or a remote host's
         // generation port when running in connected-device mode.
         val backendHost = intent.getStringExtra("backend_host") ?: LOCAL_BACKEND_HOST
+        if (backendHost != LOCAL_BACKEND_HOST && !LocalNetworkPermission.isGranted(this)) {
+            Log.w("GenerationService", "local network permission missing; refusing remote generation")
+            updateState(
+                GenerationState.Error(getString(R.string.remote_local_network_permission_required)),
+            )
+            stopSelf()
+            return START_NOT_STICKY
+        }
 
         val image = if (ultrafix) {
             try {
