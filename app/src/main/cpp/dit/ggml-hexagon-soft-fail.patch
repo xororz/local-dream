@@ -1,5 +1,5 @@
 diff --git a/src/ggml-hexagon/ggml-hexagon.cpp b/src/ggml-hexagon/ggml-hexagon.cpp
-index 44389cf..c74d9a7 100644
+index 44389cf2..ee39ad86 100644
 --- a/src/ggml-hexagon/ggml-hexagon.cpp
 +++ b/src/ggml-hexagon/ggml-hexagon.cpp
 @@ -147,6 +147,14 @@ static const char * status_to_str(uint32_t status) {
@@ -188,8 +188,8 @@ index 44389cf..c74d9a7 100644
      sess->flush_sync();
      if (sess->last_error > HTP_STATUS_OK) {
 +        if (ggml_hexagon_soft_fail()) {
-+            // graph_compute already reported GGML_STATUS_FAILED (or will on the next call);
-+            // let the caller unwind instead of taking the process down.
++            // graph_compute may already have returned success. DitEngine checks
++            // the sticky session error before handing an image to the caller.
 +            GGML_LOG_ERROR("ggml-hex: %s synchronize failed : dsp-error %s\n", sess->c_name(), status_to_str(sess->last_error));
 +            return;
 +        }
@@ -242,25 +242,28 @@ index 44389cf..c74d9a7 100644
          GGML_ABORT("ggml-hex: %s get-tensor-2d-async failed : dsp-error %s\n", sess->c_name(), status_to_str(sess->last_error));
      }
      ggml_backend_tensor_get_2d(tensor, data, offset, size, n_copies, stride_tensor, stride_data);
-@@ -7729,11 +7836,21 @@ static bool ggml_backend_hexagon_dev_get_vmem(ggml_backend_dev_t dev, int * arch
-     return false;
+@@ -7700,6 +7807,14 @@ static bool ggml_backend_hexagon_comm_allreduce_tensor(void * comm_ctx_v, struct
+     return true;
  }
  
-+// True once this device's session lost its DSP queue (see ggml_hexagon_session::mark_lost). Never
-+// creates the session: a device that has not been used cannot have lost anything.
++// A failed DSP response also leaves last_error set until the session is recreated.
++// Do not create a session just to check it.
 +static bool ggml_backend_hexagon_dev_session_lost(ggml_backend_dev_t dev) {
 +    auto * dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
-+    return dev_ctx->sess && dev_ctx->sess->lost.load();
++    return ggml_hexagon_soft_fail() && dev_ctx->sess &&
++           (dev_ctx->sess->lost || dev_ctx->sess->last_error > HTP_STATUS_OK);
 +}
 +
- static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char * name) {
-     GGML_UNUSED(reg);
-     if (strcmp(name, "ggml_backend_hexagon_dev_get_vmem") == 0) {
-         return (void *) ggml_backend_hexagon_dev_get_vmem;
+ static ggml_backend_buffer_type_t ggml_backend_hexagon_split_buffer_type(int main_device, const float * tensor_split) {
+     GGML_UNUSED(tensor_split);
+     auto reg = ggml_backend_hexagon_reg();
+@@ -7737,6 +7852,9 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
+     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
+         return (void *) ggml_backend_hexagon_split_buffer_type;
      }
 +    if (strcmp(name, "ggml_backend_hexagon_dev_session_lost") == 0) {
 +        return (void *) ggml_backend_hexagon_dev_session_lost;
 +    }
-     if (strcmp(name, "ggml_backend_split_buffer_type") == 0) {
-         return (void *) ggml_backend_hexagon_split_buffer_type;
+     if (strcmp(name, "ggml_backend_comm_init") == 0) {
+         return (void *) ggml_backend_hexagon_comm_init;
      }

@@ -86,7 +86,7 @@ struct dit_ctx {
   std::string last_error;
   int preview_interval = 0;
   // Name of the ggml backend device the diffusion model runs on ("HTP0" by default), and whether
-  // its session lost the DSP queue. A lost HTP session cannot run anything else until the process
+  // its session failed. A failed HTP session cannot run anything else until the process
   // restarts, so every later generate() fails fast with the same error instead of touching it.
   std::string htp_dev_name;
   bool htp_lost = false;
@@ -249,8 +249,7 @@ bool htp_auto_budget(const dit_ctx_params *params, HtpAutoBudget *out) {
   return true;
 }
 
-// Asks the Hexagon backend whether this device's session lost its DSP queue (see
-// ggml_hexagon_session::mark_lost). Only v73 ever reports true: v75+ keeps the upstream abort.
+// Check for a lost queue or a sticky DSP error. Only v73 reports these here.
 // Other backends (or a ggml-hexagon without the hook) read as "not lost".
 bool htp_session_lost(const std::string &dev_name) {
   if (dev_name.empty()) return false;
@@ -441,10 +440,12 @@ bool engine_generate(dit_ctx *ctx, const dit_gen_params *params, dit_progress_cb
   // Clear the sticky cancel flag so the context stays usable afterwards.
   if (cancelled) sd_cancel_generation(ctx->sd, SD_CANCEL_RESET);
 
-  if (!ok || image_count < 1 || !images || !images[0].data) {
+  // The final DSP batch can fail in synchronize(), after ggml reported success.
+  // Discard any pixels returned by sd.cpp in that case.
+  ctx->htp_lost = htp_session_lost(ctx->htp_dev_name);
+  if (ctx->htp_lost || !ok || image_count < 1 || !images || !images[0].data) {
     ctx->last_error = cancelled ? "cancelled" : "generate_image failed";
-    if (!cancelled && htp_session_lost(ctx->htp_dev_name)) {
-      ctx->htp_lost = true;
+    if (!cancelled && ctx->htp_lost) {
       ctx->last_error = kHtpSessionLostMsg;
     } else if (!cancelled && ctx->compute_limit_hit) {
       // Refused before the segment ran, so the session is intact and the next request can proceed.

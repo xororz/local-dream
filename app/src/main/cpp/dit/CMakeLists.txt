@@ -61,7 +61,7 @@ apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-pre-v79-groupnorm.patch" "${
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-v73-vmem-measure.patch" "${SDCPP_DIR}/ggml")
 # v73 (8 Gen 2): a dspqueue read/write failure marks the session lost and returns an error to the
 # caller instead of GGML_ABORT, so the host process survives (and DitEngine can say why). v75+ keeps
-# the upstream abort. Must come after ggml-v73-vmem-measure.patch, whose proc-address hook it extends.
+# the upstream abort. Keep its hunks outside the vmem patch so both can be reverse-checked.
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-soft-fail.patch" "${SDCPP_DIR}/ggml")
 # HTP concat along dim 0 (3-D and up) copied one element at a time; copy it row by row. Used by the
 # Anima rope table above.
