@@ -201,16 +201,23 @@ fun ModelRunScreen(
     modifier: Modifier = Modifier,
     isRemote: Boolean = false,
 ) {
+    val context = LocalContext.current
+    val remoteRepository = remember { RemoteRepository.getInstance(context) }
+    // Only compose the run screen once the saved host can be reached. Returning
+    // from Settings then follows the normal catalog -> select -> health path.
+    if (isRemote && remoteRepository.requiresLan && !rememberLocalNetworkGranted()) {
+        RemotePermissionScreen(navController, modifier)
+        return
+    }
+
     val serviceState by BackgroundGenerationService.generationState.collectAsState()
     val backendState by BackendService.backendState.collectAsState()
-    val context = LocalContext.current
     val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     val generationPreferences = remember { GenerationPreferences(context) }
     val coroutineScope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
     val modelRepository = remember { ModelRepository.getInstance(context) }
-    val remoteRepository = remember { RemoteRepository.getInstance(context) }
     // Control client for the host device; null in local mode. The generation
     // host feeds every backend HTTP call (generate/tokenize/health).
     val remoteClient = remember(remoteRepository.connection) {
@@ -379,7 +386,6 @@ fun ModelRunScreen(
         if (isRemote) {
             // After process recreation the remote catalog is empty; re-fetch it
             // from the saved host so the model resolves again.
-            remoteRepository.restore()
             if (remoteRepository.models.isEmpty()) {
                 remoteRepository.refresh()
             }

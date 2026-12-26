@@ -128,6 +128,11 @@ suspend fun performUpscale(
     backendHost: String = BackgroundGenerationService.LOCAL_BACKEND_HOST,
     remoteUpscalerPath: String? = null,
 ): Bitmap = withContext(Dispatchers.IO) {
+    if (!LocalNetworkPermission.canConnect(context, backendHost)) {
+        throw IllegalStateException(
+            context.getString(R.string.remote_local_network_permission_required),
+        )
+    }
     val totalStartTime = System.currentTimeMillis()
 
     val upscalerPath = remoteUpscalerPath ?: run {

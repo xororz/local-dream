@@ -4,98 +4,64 @@ import io.github.xororz.localdream.utils.Http
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 
-/**
- * Controller-side client for a host device's control API.
- *
- * Only covers the small JSON control endpoints; generation, tokenize and
- * health-check traffic goes straight to the host's native backend port via
- * [generationHost] using the same code paths as local generation.
- */
+/** Control API and health probe. Generation itself uses the native backend port. */
 class RemoteApiClient(
-    val host: String,
-    val port: Int = RemoteProtocol.CONTROL_PORT,
+    private val address: RemoteAddress,
+    private val localNetworkAllowed: () -> Boolean,
+    private val client: Call.Factory = sharedClient,
 ) {
-    private val baseUrl = "http://$host:$port"
+    val generationHost: String = "${address.host}:${RemoteProtocol.GENERATION_PORT}"
+    val canConnect: Boolean get() = address.isLoopback || localNetworkAllowed()
 
-    /** host:port of the native backend on the host device. */
-    val generationHost: String = "$host:${RemoteProtocol.GENERATION_PORT}"
-
-    private val client: OkHttpClient by lazy {
-        Http.client.newBuilder()
-            .connectTimeout(CONNECT_TIMEOUT_S, TimeUnit.SECONDS)
-            .readTimeout(READ_TIMEOUT_S, TimeUnit.SECONDS)
-            .writeTimeout(READ_TIMEOUT_S, TimeUnit.SECONDS)
-            .build()
+    // Recheck each request, including polling and stops issued after leaving
+    // the screen. A client can outlive the grant it was created with.
+    private suspend fun <T> request(block: () -> T): T? = withContext(Dispatchers.IO) {
+        if (!canConnect) return@withContext null
+        runCatching(block).getOrNull()
     }
 
-    suspend fun fetchInfo(): RemoteHostInfo? = withContext(Dispatchers.IO) {
-        runCatching {
-            get(RemoteProtocol.PATH_INFO)?.let { RemoteHostInfo.fromJson(it) }
-        }.getOrNull()
+    suspend fun fetchInfo(): RemoteHostInfo? = request {
+        get(RemoteProtocol.PATH_INFO)?.let { RemoteHostInfo.fromJson(it) }
     }
 
-    suspend fun fetchCatalog(): RemoteCatalog? = withContext(Dispatchers.IO) {
-        runCatching {
-            get(RemoteProtocol.PATH_MODELS)?.let { RemoteCatalog.fromJson(it) }
-        }.getOrNull()
+    suspend fun fetchCatalog(): RemoteCatalog? = request {
+        get(RemoteProtocol.PATH_MODELS)?.let { RemoteCatalog.fromJson(it) }
     }
 
-    suspend fun selectModel(modelId: String, width: Int, height: Int): Boolean = withContext(Dispatchers.IO) {
-        runCatching {
-            val body = JSONObject().apply {
-                put("model_id", modelId)
-                put("width", width)
-                put("height", height)
-            }
-            post(RemoteProtocol.PATH_SELECT, body) != null
-        }.getOrDefault(false)
+    suspend fun selectModel(modelId: String, width: Int, height: Int): Boolean = request {
+        val body = JSONObject().apply {
+            put("model_id", modelId)
+            put("width", width)
+            put("height", height)
+        }
+        post(RemoteProtocol.PATH_SELECT, body) != null
+    } ?: false
+
+    suspend fun fetchStatus(): RemoteHostStatus? = request {
+        get(RemoteProtocol.PATH_STATUS)?.let { RemoteHostStatus.fromJson(it) }
     }
 
-    suspend fun fetchStatus(): RemoteHostStatus? = withContext(Dispatchers.IO) {
-        runCatching {
-            get(RemoteProtocol.PATH_STATUS)?.let { RemoteHostStatus.fromJson(it) }
-        }.getOrNull()
-    }
+    /** A late stop is ignored if the host has already switched to another model. */
+    suspend fun stopBackend(modelId: String): Boolean = request {
+        post(RemoteProtocol.PATH_STOP, JSONObject().put("model_id", modelId)) != null
+    } ?: false
 
-    /**
-     * Asks the host to stop its backend, but only if [modelId] is still the
-     * host's current selection; a stop that arrives after a newer /select is
-     * ignored host-side.
-     */
-    suspend fun stopBackend(modelId: String): Boolean = withContext(Dispatchers.IO) {
-        runCatching {
-            post(RemoteProtocol.PATH_STOP, JSONObject().put("model_id", modelId)) != null
-        }.getOrDefault(false)
-    }
+    suspend fun checkGenerationHealth(): Boolean = request {
+        val request = Request.Builder().url("http://$generationHost/health").build()
+        client.newCall(request).execute().use { it.isSuccessful }
+    } ?: false
 
-    /** Direct health probe against the native backend on the host. */
-    suspend fun checkGenerationHealth(): Boolean = withContext(Dispatchers.IO) {
-        runCatching {
-            val request = Request.Builder()
-                .url("http://$generationHost/health")
-                .get()
-                .build()
-            client.newCall(request).execute().use { it.isSuccessful }
-        }.getOrDefault(false)
-    }
-
-    private fun get(path: String): JSONObject? {
-        val request = Request.Builder()
-            .url(baseUrl + path)
-            .get()
-            .build()
-        return execute(request)
-    }
+    private fun get(path: String): JSONObject? = execute(Request.Builder().url("http://$address$path").build())
 
     private fun post(path: String, body: JSONObject): JSONObject? {
         val request = Request.Builder()
-            .url(baseUrl + path)
+            .url("http://$address$path")
             .post(body.toString().toRequestBody("application/json".toMediaTypeOrNull()))
             .build()
         return execute(request)
@@ -104,11 +70,16 @@ class RemoteApiClient(
     private fun execute(request: Request): JSONObject? = client.newCall(request).execute().use { response ->
         if (!response.isSuccessful) return null
         val payload = response.body?.string() ?: return null
-        runCatching { JSONObject(payload) }.getOrNull()
+        JSONObject(payload)
     }
 
     companion object {
-        private const val CONNECT_TIMEOUT_S = 4L
-        private const val READ_TIMEOUT_S = 15L
+        private val sharedClient by lazy {
+            Http.client.newBuilder()
+                .connectTimeout(4, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .writeTimeout(15, TimeUnit.SECONDS)
+                .build()
+        }
     }
 }

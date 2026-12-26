@@ -7,9 +7,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.edit
 import io.github.xororz.localdream.R
+import io.github.xororz.localdream.remote.RemoteAddress
 import io.github.xororz.localdream.remote.RemoteApiClient
 import io.github.xororz.localdream.remote.RemoteCatalog
 import io.github.xororz.localdream.remote.RemoteProtocol
+import io.github.xororz.localdream.utils.LocalNetworkPermission
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -17,14 +19,14 @@ import kotlinx.coroutines.launch
 
 /** Saved link to a host device (A). */
 data class RemoteConnection(
-    val host: String,
-    val port: Int,
+    val address: RemoteAddress,
     val deviceName: String,
 )
 
 sealed class RemoteConnectResult {
     data class Success(val deviceName: String) : RemoteConnectResult()
     data object Unreachable : RemoteConnectResult()
+    data object PermissionRequired : RemoteConnectResult()
 }
 
 /**
@@ -38,7 +40,8 @@ sealed class RemoteConnectResult {
  * remote mode is active.
  */
 class RemoteRepository private constructor(private val context: Context) {
-    var connection by mutableStateOf<RemoteConnection?>(null)
+    // Restore before any destination decides whether to use a local backend.
+    var connection by mutableStateOf(savedConnection())
         private set
 
     var models by mutableStateOf<List<Model>>(emptyList())
@@ -68,10 +71,14 @@ class RemoteRepository private constructor(private val context: Context) {
     val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     val isActive: Boolean get() = connection != null
+    val requiresLan: Boolean get() = connection?.address?.isLoopback == false
 
-    fun client(): RemoteApiClient? = connection?.let {
-        RemoteApiClient(it.host, it.port)
-    }
+    fun client(): RemoteApiClient? = connection?.let { clientFor(it.address) }
+
+    private fun clientFor(address: RemoteAddress) = RemoteApiClient(
+        address,
+        localNetworkAllowed = { LocalNetworkPermission.isGranted(context) },
+    )
 
     fun resolutionsFor(modelId: String): List<Resolution> = resolutionsById[modelId].orEmpty()
 
@@ -96,39 +103,30 @@ class RemoteRepository private constructor(private val context: Context) {
         )
     }
 
-    /** Loads the saved connection (if any) from preferences. Idempotent. */
-    fun restore() {
-        if (connection != null) return
+    private fun savedConnection(): RemoteConnection? {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val host = prefs.getString(KEY_HOST, null) ?: return
-        connection = RemoteConnection(
-            host = host,
-            port = prefs.getInt(KEY_PORT, RemoteProtocol.CONTROL_PORT),
+        val host = prefs.getString(KEY_HOST, null) ?: return null
+        val port = prefs.getInt(KEY_PORT, RemoteProtocol.CONTROL_PORT)
+        return RemoteConnection(
+            address = RemoteAddress(host, port),
             deviceName = prefs.getString(KEY_NAME, host) ?: host,
         )
     }
 
-    /**
-     * Verifies the host at [hostInput] ("ip" or "ip:port"), fetches its
-     * catalog and persists the link on success.
-     */
-    suspend fun connect(hostInput: String): RemoteConnectResult {
-        val host = hostInput.substringBefore(':').trim()
-        val port = hostInput.substringAfter(':', "").toIntOrNull()
-            ?: RemoteProtocol.CONTROL_PORT
-        if (host.isEmpty()) return RemoteConnectResult.Unreachable
-
-        val client = RemoteApiClient(host, port)
+    /** Persist only after verifying the host and fetching a usable catalog. */
+    suspend fun connect(address: RemoteAddress): RemoteConnectResult {
+        val client = clientFor(address)
+        if (!client.canConnect) return RemoteConnectResult.PermissionRequired
         val info = client.fetchInfo() ?: return RemoteConnectResult.Unreachable
         val catalog = client.fetchCatalog() ?: return RemoteConnectResult.Unreachable
 
-        val name = info.deviceName.ifEmpty { host }
-        connection = RemoteConnection(host, port, name)
+        val name = info.deviceName.ifEmpty { address.host }
+        connection = RemoteConnection(address, name)
         applyCatalog(catalog)
         online = true
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
-            putString(KEY_HOST, host)
-            putInt(KEY_PORT, port)
+            putString(KEY_HOST, address.host)
+            putInt(KEY_PORT, address.port)
             putString(KEY_NAME, name)
         }
         return RemoteConnectResult.Success(name)
@@ -136,10 +134,12 @@ class RemoteRepository private constructor(private val context: Context) {
 
     /** Re-fetches the catalog from the saved host. */
     suspend fun refresh(): Boolean {
-        val client = client() ?: return false
+        val saved = connection ?: return false
+        val client = clientFor(saved.address)
         refreshing = true
         try {
             val catalog = client.fetchCatalog()
+            if (connection != saved) return false
             if (catalog == null) {
                 online = false
                 return false
