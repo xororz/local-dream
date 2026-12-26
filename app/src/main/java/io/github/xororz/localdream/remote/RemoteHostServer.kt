@@ -32,7 +32,7 @@ import org.json.JSONObject
 class RemoteHostServer(
     private val port: Int,
     private val handler: Handler,
-    private val canListen: () -> Boolean = { true },
+    private val canListen: () -> Boolean,
 ) {
     interface Handler {
         fun info(): JSONObject

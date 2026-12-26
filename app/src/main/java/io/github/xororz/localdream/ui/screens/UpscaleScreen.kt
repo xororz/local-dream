@@ -96,13 +96,11 @@ fun UpscaleScreen(navController: NavController, modifier: Modifier = Modifier) {
     var showUpscalerDialog by remember { mutableStateOf(false) }
     val upscalerRepository = remember { UpscalerRepository.getInstance(context) }
     val remoteRepository = remember { RemoteRepository.getInstance(context) }
-    // Connected-device mode snapshot at entry: the host runs its native
-    // backend in upscaler mode and does the actual work; this device never
-    // spawns a local process. restore() first so a process-recreated entry
-    // doesn't misread a saved connection as local mode.
-    val isRemote = remember {
-        remoteRepository.restore()
-        remoteRepository.isActive
+    // Never fall back to a local process while a saved host needs permission.
+    val isRemote = remember { remoteRepository.isActive }
+    if (isRemote && remoteRepository.requiresLan && !rememberLocalNetworkGranted()) {
+        RemotePermissionScreen(navController, modifier)
+        return
     }
     val remoteClient = remember { if (isRemote) remoteRepository.client() else null }
     val backendHost = remoteClient?.generationHost
@@ -119,8 +117,6 @@ fun UpscaleScreen(navController: NavController, modifier: Modifier = Modifier) {
     val msgImageResolutionTooLarge = stringResource(R.string.image_resolution_too_large)
     val msgFailedToLoadImage = stringResource(R.string.failed_to_load_image)
     val msgImageSaved = stringResource(R.string.image_saved)
-    val msgLocalNetworkPermission =
-        stringResource(R.string.remote_local_network_permission_required)
     val msgDownloadDone = stringResource(R.string.download_done)
     val msgErrorDownloadFailed = stringResource(R.string.error_download_failed)
     val msgUpscaleFailed = stringResource(R.string.upscale_failed)
@@ -336,24 +332,19 @@ fun UpscaleScreen(navController: NavController, modifier: Modifier = Modifier) {
             }
         }
         if (isRemote) {
-            if (!LocalNetworkPermission.isGranted(context)) {
-                remoteRepository.markPermissionRequired()
-                errorMessage = msgLocalNetworkPermission
-            } else {
-                // Process recreation lands here before the list screen's catalog
-                // refresh; without it the upscaler list (and paths) stay empty.
-                if (remoteRepository.upscalerPaths.isEmpty()) {
-                    remoteRepository.refresh()
-                }
-                remoteClient?.let { client ->
-                    client.selectModel(RemoteProtocol.UPSCALER_MODEL_ID, 512, 512)
-                    // Wait until the host's upscaler process answers /health so an
-                    // immediate upscale doesn't hit a connection refused. Bounded;
-                    // on timeout the upscale itself will surface the error.
-                    repeat(30) {
-                        if (client.checkGenerationHealth()) return@let
-                        delay(1000)
-                    }
+            // Process recreation lands here before the list screen's catalog
+            // refresh; without it the upscaler list (and paths) stay empty.
+            if (remoteRepository.upscalerPaths.isEmpty()) {
+                remoteRepository.refresh()
+            }
+            remoteClient?.let { client ->
+                client.selectModel(RemoteProtocol.UPSCALER_MODEL_ID, 512, 512)
+                // Wait until the host's upscaler process answers /health so an
+                // immediate upscale doesn't hit a connection refused. Bounded;
+                // on timeout the upscale itself will surface the error.
+                repeat(30) {
+                    if (client.checkGenerationHealth()) return@let
+                    delay(1000)
                 }
             }
         } else {
@@ -783,11 +774,6 @@ fun UpscaleScreen(navController: NavController, modifier: Modifier = Modifier) {
 
                     val targetScale = tempSelectedScale
                     selectedBitmap?.let { bitmap ->
-                        if (isRemote && !LocalNetworkPermission.isGranted(context)) {
-                            remoteRepository.markPermissionRequired()
-                            errorMessage = msgLocalNetworkPermission
-                            return@let
-                        }
                         tileProgress = null
                         currentLog = ""
                         isUpscaling = true

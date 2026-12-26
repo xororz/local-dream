@@ -384,12 +384,11 @@ class RemoteHostService : Service() {
             StateHolder._isRunning.value = running
         }
 
-        fun start(context: Context): Boolean {
-            if (!LocalNetworkPermission.isGranted(context)) return false
+        fun start(context: Context) {
+            if (!LocalNetworkPermission.isGranted(context)) return
             context.startForegroundService(
                 Intent(context, RemoteHostService::class.java),
             )
-            return true
         }
 
         fun stop(context: Context) {

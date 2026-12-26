@@ -161,7 +161,7 @@ class BackgroundGenerationService : Service() {
         // Backend to talk to: the local backend by default, or a remote host's
         // generation port when running in connected-device mode.
         val backendHost = intent.getStringExtra("backend_host") ?: LOCAL_BACKEND_HOST
-        if (backendHost != LOCAL_BACKEND_HOST && !LocalNetworkPermission.isGranted(this)) {
+        if (!LocalNetworkPermission.canConnect(this, backendHost)) {
             Log.w("GenerationService", "local network permission missing; refusing remote generation")
             updateState(
                 GenerationState.Error(getString(R.string.remote_local_network_permission_required)),

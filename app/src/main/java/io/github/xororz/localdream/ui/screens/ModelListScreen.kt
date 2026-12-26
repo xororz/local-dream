@@ -51,6 +51,7 @@ import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.*
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -79,9 +80,6 @@ import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
 import androidx.documentfile.provider.DocumentFile
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavController
 import io.github.xororz.localdream.R
 import io.github.xororz.localdream.data.*
@@ -96,7 +94,6 @@ import io.github.xororz.localdream.ui.theme.Motion
 import io.github.xororz.localdream.ui.theme.ThemePreset
 import io.github.xororz.localdream.ui.theme.scheme
 import io.github.xororz.localdream.utils.LocalNetworkPermission
-import io.github.xororz.localdream.utils.LocalNetworkPermissionRequest
 import io.github.xororz.localdream.utils.LogCapture
 import io.github.xororz.localdream.utils.TempCleaner
 import java.io.BufferedOutputStream
@@ -270,8 +267,6 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
     val msgRenameSuccess = stringResource(R.string.rename_success)
     val msgRenameFailed = stringResource(R.string.rename_failed)
     val msgRemoteOffline = stringResource(R.string.remote_banner_offline)
-    val msgLocalNetworkPermission = stringResource(R.string.remote_local_network_permission_required)
-    val msgOpenSettings = stringResource(R.string.open_settings)
 
     var downloadingModel by remember { mutableStateOf<Model?>(null) }
     var currentProgress by remember { mutableStateOf<DownloadProgress?>(null) }
@@ -291,7 +286,7 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
     val scrollBehavior =
         TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
 
-    var showSettingsDialog by remember { mutableStateOf(false) }
+    var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
     var showFileManagerDialog by remember { mutableStateOf(false) }
     var showBackupDialog by remember { mutableStateOf(false) }
     var showCleanTempDialog by remember { mutableStateOf(false) }
@@ -314,13 +309,24 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
     // models; all local management actions (download/import/delete/rename)
     // are hidden because they would act on this device's storage.
     val remoteActive = remoteRepository.isActive
+    val lanGranted = rememberLocalNetworkGranted()
+    val permissionRequired = remoteRepository.requiresLan && !lanGranted
+    val preferences = remember(context) { context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE) }
+    var listenOnAllAddresses by remember {
+        mutableStateOf(preferences.getBoolean("listen_on_all_addresses", false))
+    }
+
+    fun setLanListening(enabled: Boolean) {
+        listenOnAllAddresses = enabled
+        preferences.edit { putBoolean("listen_on_all_addresses", enabled) }
+    }
+
+    val enableLanListening = rememberLocalNetworkRequest { setLanListening(true) }
+    val openSettings = { context.startActivity(LocalNetworkPermission.settingsIntent(context)) }
 
     var showHelpDialog by remember { mutableStateOf(false) }
 
-    val isFirstLaunch = remember {
-        context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
-            .getBoolean("is_first_launch", true)
-    }
+    val isFirstLaunch = remember { preferences.getBoolean("is_first_launch", true) }
 
     // Collected (not keyed on the state) so a state transition cannot cancel
     // an in-flight handler: with LaunchedEffect(state) the Success snackbar
@@ -378,42 +384,26 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
             showHelpDialog = true
             // Written here instead of inside remember: composition may be
             // discarded, effects only run once it is committed.
-            context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
-                .edit { putBoolean("is_first_launch", false) }
+            preferences.edit { putBoolean("is_first_launch", false) }
         }
         scope.launch {
             currentBaseUrl = generationPreferences.getBaseUrl()
             selectedSource = generationPreferences.getSelectedSource()
         }
         modelRepository.ensureLoaded()
-        // Re-establish a saved device link and pull a fresh catalog; on
-        // failure the offline banner offers a retry.
-        remoteRepository.restore()
-        if (remoteRepository.isActive) {
-            if (LocalNetworkPermission.isGranted(context)) {
-                remoteRepository.refresh()
-            } else {
-                remoteRepository.markPermissionRequired()
-            }
+    }
+
+    LaunchedEffect(remoteRepository.connection, permissionRequired) {
+        if (remoteActive && !permissionRequired) {
+            remoteRepository.refresh()
         }
     }
 
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME &&
-                remoteRepository.isActive &&
-                remoteRepository.permissionRequired &&
-                LocalNetworkPermission.isGranted(context)
-            ) {
-                scope.launch { remoteRepository.refresh() }
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    val listedModels = when {
+        permissionRequired -> emptyList()
+        remoteActive -> remoteRepository.models
+        else -> modelRepository.models
     }
-
-    val listedModels = if (remoteActive) remoteRepository.models else modelRepository.models
     val cpuModels = remember(listedModels, pinnedIds) {
         PinnedModels.sort(listedModels.filter { it.runOnCpu && !it.isDit }, pinnedIds)
     }
@@ -431,7 +421,6 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
     )
 
     val lastViewedPage = remember {
-        val preferences = context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
         preferences.getInt("last_viewed_page", 0)
     }
 
@@ -441,7 +430,6 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
     )
 
     LaunchedEffect(pagerState.currentPage) {
-        val preferences = context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
         preferences.edit { putInt("last_viewed_page", pagerState.currentPage) }
     }
 
@@ -980,7 +968,7 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                             // when the host has an upscaler installed; locally
                             // it needs this device's Qualcomm NPU.
                             val showUpscaleEntry = if (remoteActive) {
-                                remoteRepository.upscalerPaths.isNotEmpty()
+                                !permissionRequired && remoteRepository.upscalerPaths.isNotEmpty()
                             } else {
                                 Model.isQualcommDevice()
                             }
@@ -1033,21 +1021,11 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
             if (remoteActive) {
                 RemoteModeBanner(
                     deviceName = remoteRepository.connection?.deviceName ?: "",
-                    online = remoteRepository.online,
-                    permissionRequired = remoteRepository.permissionRequired,
+                    online = remoteRepository.online && !permissionRequired,
+                    permissionRequired = permissionRequired,
+                    onOpenSettings = openSettings,
                     refreshing = remoteRepository.refreshing,
-                    onRefresh = {
-                        LocalNetworkPermissionRequest.request(context) { granted ->
-                            if (granted) {
-                                scope.launch { remoteRepository.refresh() }
-                            } else {
-                                remoteRepository.markPermissionRequired()
-                            }
-                        }
-                    },
-                    onOpenSettings = {
-                        context.startActivity(LocalNetworkPermission.settingsIntent(context))
-                    },
+                    onRefresh = { scope.launch { remoteRepository.refresh() } },
                     onDisconnect = { remoteRepository.disconnect() },
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                 )
@@ -1231,7 +1209,7 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
 
     // Settings overlay with predictive back support.
     // drawerOffset: 0f = fully open, 1f = fully off-screen to the right.
-    val drawerOffset = remember { Animatable(1f) }
+    val drawerOffset = remember { Animatable(if (showSettingsDialog) 0f else 1f) }
     val drawerAnimSpec = tween<Float>(Motion.DurationLong, easing = Motion.Emphasized)
     LaunchedEffect(showSettingsDialog) {
         drawerOffset.animateTo(
@@ -1453,10 +1431,6 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                                     containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                                 ),
                             ) {
-                                val preferences = LocalContext.current.getSharedPreferences(
-                                    "app_prefs",
-                                    Context.MODE_PRIVATE,
-                                )
                                 var useImg2img by remember {
                                     mutableStateOf(
                                         preferences.getBoolean("use_img2img", true).also {
@@ -1479,11 +1453,6 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                                 var captureLogs by remember {
                                     mutableStateOf(
                                         preferences.getBoolean("enable_log_capture", false),
-                                    )
-                                }
-                                var listenOnAllAddresses by remember {
-                                    mutableStateOf(
-                                        preferences.getBoolean("listen_on_all_addresses", false),
                                     )
                                 }
                                 var enableTagAutocomplete by remember {
@@ -1835,47 +1804,27 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                                 HorizontalDivider(
                                     modifier = Modifier.padding(horizontal = 16.dp),
                                 )
+                                val listenBlocked = listenOnAllAddresses && !lanGranted
                                 SwitchSettingRow(
                                     title = stringResource(R.string.listen_on_all_addresses),
-                                    description = stringResource(R.string.listen_on_all_addresses_hint),
-                                    checked = listenOnAllAddresses,
-                                    onCheckedChange = { checked ->
-                                        fun applyListenOnAll(enabled: Boolean) {
-                                            listenOnAllAddresses = enabled
-                                            preferences.edit {
-                                                putBoolean("listen_on_all_addresses", enabled)
-                                            }
-                                        }
-                                        if (checked && !LocalNetworkPermission.isGranted(context)) {
-                                            LocalNetworkPermissionRequest.request(
-                                                context,
-                                            ) { granted ->
-                                                if (granted) {
-                                                    applyListenOnAll(true)
-                                                } else {
-                                                    scope.launch {
-                                                        val result =
-                                                            snackbarHostState.showSnackbar(
-                                                                message = msgLocalNetworkPermission,
-                                                                actionLabel = msgOpenSettings,
-                                                                withDismissAction = true,
-                                                            )
-                                                        if (result ==
-                                                            SnackbarResult.ActionPerformed
-                                                        ) {
-                                                            context.startActivity(
-                                                                LocalNetworkPermission
-                                                                    .settingsIntent(context),
-                                                            )
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        } else {
-                                            applyListenOnAll(checked)
-                                        }
+                                    description = if (listenBlocked) {
+                                        stringResource(R.string.listen_on_all_addresses_blocked)
+                                    } else {
+                                        stringResource(R.string.listen_on_all_addresses_hint)
+                                    },
+                                    checked = listenOnAllAddresses && lanGranted,
+                                    onCheckedChange = { enabled ->
+                                        if (enabled) enableLanListening() else setLanListening(false)
                                     },
                                 )
+                                if (listenBlocked) {
+                                    TextButton(
+                                        onClick = openSettings,
+                                        modifier = Modifier.padding(horizontal = 8.dp),
+                                    ) {
+                                        Text(stringResource(R.string.open_settings))
+                                    }
+                                }
                             }
                         }
                     }
@@ -2068,35 +2017,29 @@ private fun RemoteModeBanner(
                 imageVector = Icons.Default.Devices,
                 contentDescription = null,
                 modifier = Modifier.size(20.dp),
-                tint = if (online) {
-                    MaterialTheme.colorScheme.onSecondaryContainer
-                } else {
-                    MaterialTheme.colorScheme.onErrorContainer
-                },
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = stringResource(R.string.remote_banner_connected, deviceName),
                     style = MaterialTheme.typography.labelLarge,
-                    color = if (online) {
-                        MaterialTheme.colorScheme.onSecondaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.onErrorContainer
-                    },
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 if (!online) {
-                    val remoteMessage = if (permissionRequired) {
-                        stringResource(R.string.remote_local_network_permission_required)
+                    val message = if (permissionRequired) {
+                        R.string.remote_local_network_permission_required
                     } else {
-                        stringResource(R.string.remote_banner_offline)
+                        R.string.remote_banner_offline
                     }
-                    Text(
-                        text = remoteMessage,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                    )
+                    Text(stringResource(message), style = MaterialTheme.typography.bodySmall)
                 }
             }
+        }
+        // Keep actions off the title line, even after access is restored.
+        FlowRow(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.End,
+        ) {
             if (permissionRequired) {
                 TextButton(onClick = onOpenSettings) {
                     Text(stringResource(R.string.open_settings))

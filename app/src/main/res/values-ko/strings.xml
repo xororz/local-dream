@@ -11,6 +11,7 @@
     <string name="capture_logs_hint">모델 실행 중 앱 로그를 수집하고 종료 후 표시합니다</string>
     <string name="listen_on_all_addresses">LAN 접근 허용</string>
     <string name="listen_on_all_addresses_hint">같은 네트워크의 다른 기기가 백엔드(포트 8081)에 접근할 수 있게 합니다. 끄면 로컬에서만 접근할 수 있습니다.</string>
+    <string name="listen_on_all_addresses_blocked">현재 이 기기에서만 접근할 수 있습니다. 주변 기기 권한을 허용하면 LAN 접근이 다시 활성화됩니다.</string>
     <string name="tag_autocomplete">태그 자동 완성</string>
     <string name="tag_autocomplete_hint">프롬프트를 입력하는 동안 태그를 제안하고 수정합니다</string>
     <string name="tag_alias_label">별칭</string>
@@ -482,7 +483,7 @@
     <string name="remote_host_notify">Local Dream을 로컬 네트워크에서 제어할 수 있습니다</string>
     <string name="remote_screen_shield">검은 화면(계속 실행)</string>
     <string name="remote_screen_shield_exit">탭하여 종료</string>
-    <string name="remote_local_network_permission_required">Android 17 이상에서 기기 연결을 사용하려면 로컬 네트워크 권한이 필요합니다. 앱 설정에서 주변 기기/로컬 네트워크 접근을 허용하세요.</string>
+    <string name="remote_local_network_permission_required">로컬 네트워크를 사용하려면 앱 설정에서 주변 기기 권한을 허용하세요.</string>
     <string name="open_settings">설정 열기</string>
     <string name="ultrafix_import_action">로컬 이미지 가져오기</string>
     <string name="ultrafix_import_title">UltraFix용 이미지 가져오기</string>
