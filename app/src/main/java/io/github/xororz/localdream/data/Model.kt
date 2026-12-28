@@ -722,10 +722,14 @@ class ModelRepository private constructor(private val context: Context) {
                 add(createQwenImage21Model())
                 add(createQwenImage21Model(turbo = true))
                 add(createKrea2TurboModel())
-                // Only ConvRot devices have two weight sets; newer ones read the
-                // same bf16 file for both, so they get a single entry.
-                if (DitEngine.usesConvRotWeights()) add(createAnimaTurboModel(context, baseUrl, gptaq = true))
-                add(createAnimaTurboModel(context, baseUrl))
+                if (DitEngine.usesConvRotWeights()) {
+                    add(createAnimaTurboModel(context, baseUrl, gptaq = true))
+                    // The GPTQ weights are not offered any more. A copy on the
+                    // device stays in the list, to be used and deleted.
+                    createAnimaTurboModel(context, baseUrl).takeIf { it.isDownloaded }?.let(::add)
+                } else {
+                    add(createAnimaTurboModel(context, baseUrl))
+                }
                 val modelsDir = Model.getModelsDir(context)
                 VideoModel.entries.forEach {
                     if (!VideoModel.conflictsWithImport(File(modelsDir, it.id))) add(it.model(context, baseUrl))
@@ -1290,6 +1294,10 @@ class ModelRepository private constructor(private val context: Context) {
             "anima_turbo_v1_2", "anima_turbo_v1_2_gptaq",
         )
 
+        // Built-in models that are only listed on this device while a copy is
+        // installed. Without one, a folder is what an unfinished download left.
+        fun isRetiredModelId(id: String): Boolean = id == "anima_turbo_v1_2" && DitEngine.usesConvRotWeights()
+
         // Reserve video IDs for new imports only. scanCustomModels still
         // recognizes existing imports with these names. Shared storage
         // ignores case, so check both sets with the same comparison.
@@ -1310,8 +1318,8 @@ class ModelRepository private constructor(private val context: Context) {
 }
 
 private fun createAnimaTurboModel(context: Context, baseUrl: String, gptaq: Boolean = false): Model {
-    // The GPTQ entry keeps the original id, so existing downloads, settings
-    // and history carry over.
+    // The original id: bf16 weights on newer devices, and on ConvRot devices the
+    // GPTQ weights of those who downloaded them before the GPTAQ ones came.
     val id = if (gptaq) "anima_turbo_v1_2_gptaq" else "anima_turbo_v1_2"
     val convRot = DitEngine.usesConvRotWeights()
     val packageFiles = if (gptaq) {
