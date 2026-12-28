@@ -73,6 +73,11 @@ apply_local_patches("${SDCPP_DIR}"
     # between the matmuls and the attention. The video models (Wan, MiniMax-H3) keep the prefetch from
     # storage of stable-diffusion.cpp.
     stable-diffusion.cpp-stream-ahead.patch
+    # MiniMax-H3-Image on 8 Gen 2/3: its blocks with the fused ops, the text encoder of Qwen Image 2.1 with the
+    # ClipProj layers in place of the 27B one, and its VAE. The published INT4 file is used as it is: the loader
+    # reorders the rows of q and k, and the token refiner is converted to INT4 once, to a file beside it.
+    # Files with packed weights (dit_engine_api.pack_weights) can be read. FastH3, the video model, runs as before.
+    stable-diffusion.cpp-h3-image.patch
 )
 apply_local_patches("${SDCPP_DIR}/ggml"
     ggml.patch
@@ -113,6 +118,8 @@ apply_local_patches("${SDCPP_DIR}/ggml"
     # A lost wakeup in the DSP's worker queue (a model could stop for good), wrong vectors in ConvRot matmuls and
     # convolutions before v79, and an error instead of waiting forever for a DSP that does not answer.
     ggml-hexagon-dsp-fixes.patch
+    # MiniMax-H3-Image: what its blocks and its VAE need from the fused ops above.
+    ggml-hexagon-h3-image.patch
 )
 
 set(GGML_HEXAGON ON CACHE BOOL "" FORCE)

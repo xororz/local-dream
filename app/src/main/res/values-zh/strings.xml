@@ -229,12 +229,14 @@
 
     <!-- Error Messages -->
     <string name="error_download_failed">下载失败: %s</string>
+    <string name="error_model_access">没有此模型的访问权限（%s）。请在其 Hugging Face 页面申请访问并输入访问令牌。下载源必须为 huggingface.co。</string>
     <string name="error_request_failed">请求失败: %s</string>
     <string name="unknown_error">未知错误</string>
 
     <!-- Info Messages -->
     <string name="image_saved">图片已保存到相册</string>
     <string name="loading_model">模型加载中…</string>
+    <string name="packing_model">正在压缩模型文件（仅一次）：%1$d%%</string>
 
     <!-- File Manager -->
     <string name="file_manager">文件管理器</string>
@@ -442,6 +444,15 @@
     <string name="qwen_image_2_1_description">FP8 DiT + Qwen3-VL-8B，20 步。</string>
     <string name="qwen_image_2_1_turbo_description">FP8 DiT + Qwen3-VL-8B，8 步。</string>
     <string name="krea_2_turbo_description">12B DiT，8 步。</string>
+    <string name="minimax_h3_image_description">实验性支持。INT4 20B DiT + Qwen3-VL-8B，6 步（4 步更快，但细节略少）。首次启动后另需 0.4GB。欧盟、英国、韩国和美国不可使用。</string>
+    <string name="minimax_h3_image_gptq_description">实验性支持。INT4 权重用 GPTQ 重新量化，画质优于 MiniMax H3 Image。6 步（4 步更快，但细节略少）。下载需要在 Hugging Face 上获得批准。欧盟、英国、韩国和美国不可使用。</string>
+    <string name="minimax_h3_image_license_notice">对此模型的支持是实验性的。它适用 MiniMax-H3-Image Community License，欧盟、英国、韩国和美国不在许可范围内。</string>
+    <string name="minimax_h3_image_license_consent">我不会在欧盟、英国、韩国和美国使用此模型或用它生成的图像，并遵守许可第 V 条和 Exhibit A 的使用限制。</string>
+    <string name="read_license">阅读许可全文</string>
+    <string name="model_access_hint">此模型需要批准。请在其 Hugging Face 页面申请访问，获批后输入同一账号的访问令牌（类型为 Read）。仅当下载源为 huggingface.co 时才能下载。</string>
+    <string name="model_access_request">在 Hugging Face 上申请访问</string>
+    <string name="huggingface_token">Hugging Face 访问令牌</string>
+    <string name="huggingface_token_hint">仅用于需要批准的模型，只会发送到 huggingface.co。</string>
     <string name="anima_turbo_description">2B 动漫 DiT + Qwen3 0.6B，8 步。非商业许可。</string>
     <string name="anima_turbo_gptaq_description">INT4 (GPTAQ) 2B 动漫 DiT + Qwen3 0.6B，8 步。非商业许可。</string>
     <string name="anima_turbo_gptq_description">已停止提供，由 GPTAQ 版本取代。删除可释放 2.1 GB。</string>

@@ -134,6 +134,13 @@ data class Model(
     // their parts are pulled straight from the repositories that publish them
     // instead of being rehosted.
     val packageFiles: List<String> = emptyList(),
+    // For models whose license limits where and how they may be used: the download only starts
+    // after the user has accepted licenseConsent.
+    val licenseNotice: String = "",
+    val licenseConsent: String = "",
+    val licenseUrl: String = "",
+    // Page on which the user has to ask for access before the download works, see HuggingFaceToken.
+    val accessUrl: String = "",
 ) {
     val isDit: Boolean get() = ditKind.isNotEmpty()
     val videoModel: VideoModel? get() = VideoModel.fromKind(ditKind)
@@ -360,6 +367,32 @@ data class Model(
             "Osrivers/wan_2.1_vae.safetensors/resolve/main/wan_2.1_vae.safetensors|vae.safetensors",
         )
 
+        // Only on ConvRot devices: there is no smaller file than INT4 that newer ones
+        // could read. The engine converts the 16 bit part of the DiT on the first start.
+        val MINIMAX_H3_IMAGE_PACKAGE_FILES = miniMaxH3ImagePackageFiles(
+            "toxicdog/MiniMax-H3-Image-INT4-ConvRot/resolve/main/diffusion_models/" +
+                "minimax_h3_image_pruned_int4_convrot.safetensors",
+        )
+
+        // Quantized with GPTQ and already packed. The license wants the user's agreement before
+        // access, so the author approves each download.
+        const val MINIMAX_H3_IMAGE_GPTQ_REPO = "CloverTech/MiniMax-H3-Image-INT4-GPTQ-LocalDream"
+        val MINIMAX_H3_IMAGE_GPTQ_PACKAGE_FILES = miniMaxH3ImagePackageFiles(
+            "$MINIMAX_H3_IMAGE_GPTQ_REPO/resolve/main/" +
+                "minimax_h3_image_pruned_int4_convrot_gptq.packed.safetensors",
+        )
+
+        private fun miniMaxH3ImagePackageFiles(dit: String) = listOf(
+            "$dit|${DitEngine.CONVROT_DIT}",
+            "bartowski/Qwen_Qwen3-VL-8B-Instruct-GGUF/resolve/main/" +
+                "Qwen_Qwen3-VL-8B-Instruct-Q4_0.gguf|llm.gguf",
+            "NicoLab28/ClipProj-MiniMax-H3/resolve/main/" +
+                "mmh3-8b-ClipProj-v3.1.safetensors|connectors.safetensors",
+            "Comfy-Org/MiniMax-H3-Image/resolve/main/vae/" +
+                "minimax_h3_image_vae_fp16.safetensors|vae.safetensors",
+            "Qwen/Qwen3-VL-8B-Instruct/resolve/main/tokenizer.json|tokenizer.json",
+        )
+
         // Anima turbo v1.2 on the DiT engine. sd.cpp recognises Anima from the
         // llm_adapter weights in the DiT file, so the package only needs the
         // usual dit/llm/vae/tokenizer layout. ConvRot devices (v73/v75) get the
@@ -456,6 +489,7 @@ data class Model(
             "qwen21" -> "QWEN_IMAGE_2_1"
             "krea2turbo" -> "KREA_2_TURBO"
             "animadit" -> "ANIMA_DIT"
+            "minimaxh3" -> "MINIMAX_H3"
             else -> VideoModel.fromKind(ditKind)?.name.orEmpty()
         }
 
@@ -721,6 +755,7 @@ class ModelRepository private constructor(private val context: Context) {
                 add(createFlux3Model())
                 add(createQwenImage21Model())
                 add(createQwenImage21Model(turbo = true))
+                addAll(miniMaxH3ImageModels(context, baseUrl))
                 add(createKrea2TurboModel())
                 if (DitEngine.usesConvRotWeights()) {
                     add(createAnimaTurboModel(context, baseUrl, gptaq = true))
@@ -1291,7 +1326,7 @@ class ModelRepository private constructor(private val context: Context) {
             // DiT
             "z_image_turbo", "flux2_klein_4b", "flux2_klein_9b", "qwen_image_2_1",
             "flux3_image_klein", "qwen_image_2_1_turbo", "krea_2_turbo",
-            "anima_turbo_v1_2", "anima_turbo_v1_2_gptaq",
+            "anima_turbo_v1_2", "anima_turbo_v1_2_gptaq", "minimax_h3_image", "minimax_h3_image_gptq",
         )
 
         // Built-in models that are only listed on this device while a copy is
@@ -1315,6 +1350,50 @@ class ModelRepository private constructor(private val context: Context) {
             instance ?: ModelRepository(context.applicationContext).also { instance = it }
         }
     }
+}
+
+private fun miniMaxH3ImageModels(context: Context, baseUrl: String): List<Model> {
+    if (!DitEngine.usesConvRotWeights()) return emptyList()
+    return listOf(true, false).map { createMiniMaxH3ImageModel(context, baseUrl, gptq = it) }
+}
+
+private fun createMiniMaxH3ImageModel(context: Context, baseUrl: String, gptq: Boolean): Model {
+    val id = if (gptq) "minimax_h3_image_gptq" else "minimax_h3_image"
+    val packageFiles =
+        if (gptq) Model.MINIMAX_H3_IMAGE_GPTQ_PACKAGE_FILES else Model.MINIMAX_H3_IMAGE_PACKAGE_FILES
+    return Model(
+        id = id,
+        name = if (gptq) "MiniMax H3 Image GPTQ" else "MiniMax H3 Image",
+        description = context.getString(
+            if (gptq) R.string.minimax_h3_image_gptq_description else R.string.minimax_h3_image_description,
+        ),
+        baseUrl = baseUrl,
+        packageFiles = packageFiles,
+        licenseNotice = context.getString(R.string.minimax_h3_image_license_notice),
+        licenseConsent = context.getString(R.string.minimax_h3_image_license_consent),
+        licenseUrl = "https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/main/LICENSE",
+        accessUrl = if (gptq) "https://huggingface.co/${Model.MINIMAX_H3_IMAGE_GPTQ_REPO}" else "",
+        generationSize = 1024,
+        approximateSize = if (gptq) "15.2GB" else "17.4GB",
+        isDownloaded = Model.isDitPackageDownloaded(
+            context,
+            id,
+            "minimaxh3",
+            packageFiles,
+        ),
+        codeDefaults = ModelConfig(
+            prompt = "A red ceramic mug on a wooden desk by the window, snowy mountains outside, " +
+                "soft morning light, a small paper card with the words \"MiniMax H3\"",
+            negativePrompt = "",
+            // The output layer has a part for each of the six steps it was distilled to.
+            steps = 6f,
+            cfg = 1f,
+            scheduler = "euler",
+            denoiseStrength = 1f,
+        ),
+        runOnCpu = false,
+        ditKind = "minimaxh3",
+    )
 }
 
 private fun createAnimaTurboModel(context: Context, baseUrl: String, gptaq: Boolean = false): Model {

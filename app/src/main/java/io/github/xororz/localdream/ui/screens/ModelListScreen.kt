@@ -32,6 +32,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -73,6 +74,8 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -865,14 +868,47 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                 },
             )
         } else {
+            // Some licenses have to be accepted first. Asked again for every download.
+            val needsConsent = model.licenseConsent.isNotEmpty()
+            var licenseAccepted by remember(model.id) { mutableStateOf(false) }
             AlertDialog(
                 onDismissRequest = { showDownloadConfirm = null },
                 title = { Text(stringResource(R.string.download_model)) },
                 text = {
-                    Text(stringResource(R.string.download_model_hint, model.name))
+                    Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                        Text(stringResource(R.string.download_model_hint, model.name))
+                        if (needsConsent) {
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Text(model.licenseNotice)
+                            LinkText(stringResource(R.string.read_license), model.licenseUrl)
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .toggleable(
+                                        value = licenseAccepted,
+                                        role = Role.Checkbox,
+                                        onValueChange = { licenseAccepted = it },
+                                    )
+                                    .padding(vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(checked = licenseAccepted, onCheckedChange = null)
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Text(model.licenseConsent)
+                            }
+                        }
+                        if (model.accessUrl.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Text(stringResource(R.string.model_access_hint))
+                            LinkText(stringResource(R.string.model_access_request), model.accessUrl)
+                            HuggingFaceTokenField(modifier = Modifier.padding(top = 8.dp))
+                        }
+                    }
                 },
                 confirmButton = {
                     TextButton(
+                        enabled = !needsConsent || licenseAccepted,
                         onClick = {
                             showDownloadConfirm = null
                             downloadingModel = model
@@ -880,7 +916,7 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                             model.startDownload(context)
                         },
                     ) {
-                        Text(stringResource(R.string.confirm))
+                        Text(stringResource(if (needsConsent) R.string.download else R.string.confirm))
                     }
                 },
                 dismissButton = {
@@ -1452,6 +1488,7 @@ fun ModelListScreen(navController: NavController, modifier: Modifier = Modifier)
                                     )
                                 }
                             }
+                            HuggingFaceTokenField(modifier = Modifier.padding(top = 8.dp))
                         }
                     }
                     // Where models are kept (GitHub build only, see ModelStorage)
@@ -3887,6 +3924,50 @@ private fun SwitchSettingRow(
             onCheckedChange = onCheckedChange,
         )
     }
+}
+
+@Composable
+private fun LinkText(text: String, url: String) {
+    Text(
+        buildAnnotatedString {
+            withLink(
+                LinkAnnotation.Url(
+                    url = url,
+                    styles = TextLinkStyles(
+                        style = SpanStyle(
+                            color = MaterialTheme.colorScheme.primary,
+                            textDecoration = TextDecoration.Underline,
+                        ),
+                    ),
+                ),
+            ) {
+                append(text)
+            }
+        },
+    )
+}
+
+/** The access token for models that need approval, saved as it is typed. */
+@Composable
+private fun HuggingFaceTokenField(modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    var token by remember { mutableStateOf(HuggingFaceToken.get(context)) }
+    OutlinedTextField(
+        value = token,
+        onValueChange = {
+            token = it.trim()
+            HuggingFaceToken.set(context, token)
+        },
+        label = { Text(stringResource(R.string.huggingface_token)) },
+        supportingText = { Text(stringResource(R.string.huggingface_token_hint)) },
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(
+            keyboardType = KeyboardType.Password,
+            autoCorrectEnabled = false,
+        ),
+        singleLine = true,
+        modifier = modifier.fillMaxWidth(),
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)

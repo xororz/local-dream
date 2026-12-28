@@ -9,6 +9,8 @@ import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import io.github.xororz.localdream.R
+import io.github.xororz.localdream.data.DitEngine
+import io.github.xororz.localdream.data.HuggingFaceToken
 import io.github.xororz.localdream.data.Model
 import io.github.xororz.localdream.data.ModelStorage
 import io.github.xororz.localdream.data.VideoModel
@@ -28,6 +30,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Request
+import okhttp3.Response
 
 class ModelDownloadService : Service() {
     private val serviceScope = CoroutineScope(Dispatchers.IO + Job())
@@ -285,7 +288,8 @@ class ModelDownloadService : Service() {
         for ((remote, local) in parts) {
             val dest = File(modelDir, local)
             val expected = sizes[remote] ?: -1L
-            if (dest.exists() && expected > 0 && dest.length() == expected) {
+            // A DiT that was packed here is complete too, although it is smaller than the published file.
+            if (dest.exists() && expected > 0 && (dest.length() == expected || DitEngine.isPacked(dest))) {
                 completedBytes += expected
                 Log.i(TAG, "Package file already complete: $local")
                 continue
@@ -331,7 +335,7 @@ class ModelDownloadService : Service() {
     private fun remoteSize(url: String): Long {
         val request = Request.Builder().url(url).head().build()
         return runCatching {
-            client.newCall(request).execute().use { response ->
+            execute(request).use { response ->
                 if (response.isSuccessful) {
                     response.header("Content-Length")?.toLongOrNull() ?: -1L
                 } else {
@@ -339,6 +343,18 @@ class ModelDownloadService : Service() {
                 }
             }
         }.getOrDefault(-1L)
+    }
+
+    // Some repositories only answer to users their author approved. The token is sent only if the server asks
+    // for one, so a wrong token does not get in the way of the public files. OkHttp drops it when the
+    // download is redirected to another host.
+    private fun execute(request: Request): Response {
+        val response = client.newCall(request).execute()
+        if (response.code != 401 && response.code != 403) return response
+        val token = HuggingFaceToken.get(this)
+        if (token.isEmpty() || !HuggingFaceToken.mayBeSentTo(request.url)) return response
+        response.close()
+        return client.newCall(request.newBuilder().header("Authorization", "Bearer $token").build()).execute()
     }
 
     private suspend fun downloadFile(
@@ -353,7 +369,10 @@ class ModelDownloadService : Service() {
             .url(url)
             .build()
 
-        client.newCall(request).execute().use { response ->
+        execute(request).use { response ->
+            if (response.code == 401 || response.code == 403) {
+                throw Exception(getString(R.string.error_model_access, response.code.toString()))
+            }
             if (!response.isSuccessful) {
                 throw Exception(getString(R.string.error_download_failed, response.code.toString()))
             }

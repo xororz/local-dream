@@ -229,12 +229,14 @@
 
     <!-- Error Messages -->
     <string name="error_download_failed">다운로드 실패: %s</string>
+    <string name="error_model_access">이 모델에 접근할 권한이 없습니다(%s). Hugging Face 페이지에서 접근을 요청하고 액세스 토큰을 입력하세요. 다운로드 소스는 huggingface.co여야 합니다.</string>
     <string name="error_request_failed">요청 실패: %s</string>
     <string name="unknown_error">알 수 없는 오류</string>
 
     <!-- Info Messages -->
     <string name="image_saved">이미지를 갤러리에 저장했습니다</string>
     <string name="loading_model">모델 로드 중…</string>
+    <string name="packing_model">모델 파일 압축 중 (처음 한 번만): %1$d%%</string>
 
     <!-- File Manager -->
     <string name="file_manager">파일 관리자</string>
@@ -442,6 +444,15 @@
     <string name="qwen_image_2_1_description">FP8 DiT + Qwen3-VL-8B, 20 스텝.</string>
     <string name="qwen_image_2_1_turbo_description">FP8 DiT + Qwen3-VL-8B, 8 스텝.</string>
     <string name="krea_2_turbo_description">12B DiT, 8 스텝.</string>
+    <string name="minimax_h3_image_description">실험적 지원. INT4 20B DiT + Qwen3-VL-8B, 6 스텝(4 스텝은 더 빠르지만 디테일이 조금 줄어듭니다). 첫 실행 후 0.4GB가 더 필요합니다. EU, 영국, 한국, 미국에서는 사용할 수 없습니다.</string>
+    <string name="minimax_h3_image_gptq_description">실험적 지원. INT4 가중치를 GPTQ로 다시 양자화하여 MiniMax H3 Image보다 화질이 좋습니다. 6 스텝(4 스텝은 더 빠르지만 디테일이 조금 줄어듭니다). 다운로드하려면 Hugging Face에서 승인을 받아야 합니다. EU, 영국, 한국, 미국에서는 사용할 수 없습니다.</string>
+    <string name="minimax_h3_image_license_notice">이 모델은 실험적으로 지원됩니다. MiniMax-H3-Image Community License가 적용되며 EU, 영국, 한국, 미국은 허용 지역이 아닙니다.</string>
+    <string name="minimax_h3_image_license_consent">EU, 영국, 한국, 미국에서는 이 모델과 이 모델로 만든 이미지를 사용하지 않으며, 라이선스 제V조와 Exhibit A의 사용 제한을 따르겠습니다.</string>
+    <string name="read_license">라이선스 전문 읽기</string>
+    <string name="model_access_hint">이 모델은 승인이 필요합니다. Hugging Face 페이지에서 접근을 요청하고 승인되면 같은 계정의 액세스 토큰(Read 유형)을 입력하세요. 다운로드 소스가 huggingface.co일 때만 다운로드할 수 있습니다.</string>
+    <string name="model_access_request">Hugging Face에서 접근 요청</string>
+    <string name="huggingface_token">Hugging Face 액세스 토큰</string>
+    <string name="huggingface_token_hint">승인이 필요한 모델에만 사용하며 huggingface.co로만 전송됩니다.</string>
     <string name="anima_turbo_description">2B 애니메이션 DiT + Qwen3 0.6B, 8 스텝. 비상업적 라이선스.</string>
     <string name="anima_turbo_gptaq_description">INT4 (GPTAQ) 2B 애니메이션 DiT + Qwen3 0.6B, 8 스텝. 비상업적 라이선스.</string>
     <string name="anima_turbo_gptq_description">제공 종료(GPTAQ 버전으로 대체). 삭제하면 2.1GB가 확보됩니다.</string>
