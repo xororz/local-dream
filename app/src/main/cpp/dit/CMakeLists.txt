@@ -57,6 +57,22 @@ apply_local_patches("${SDCPP_DIR}"
     # 2-float rows, which the HTP kernels run element by element (~60% of DiT time on v73). The rope is
     # now x*C + swap_halves(x)*S on d_head-long rows, from tables built on the host.
     stable-diffusion.cpp-anima-rope-table.patch
+    # Anima: QK norm + RoPE of the self-attention as one op (GGML_OP_QKNORM_ROPE).
+    stable-diffusion.cpp-anima-fused-rope.patch
+    # Anima: LayerNorm + scale + shift as one op (GGML_OP_NORM_MODULATE).
+    stable-diffusion.cpp-anima-fused-adaln.patch
+    # Anima: GELU inside the ConvRot matmul before it. LOCALDREAM_FAST_KERNELS=0 goes back to the plain ops.
+    stable-diffusion.cpp-anima-fast-kernels.patch
+    # Anima: the HMX attention kernel below.
+    stable-diffusion.cpp-anima-fast-flash-attn.patch
+    # Read the weights with several threads and ahead of time, and log where the time goes ("[timing]").
+    stable-diffusion.cpp-fast-load-timing.patch
+    # Qwen Image 2.1: the fused ops, prompt cache, and copies in RAM of the blocks that do not fit on the NPU.
+    stable-diffusion.cpp-qwen21-fast.patch
+    # Load the next blocks in the background while the NPU computes, and keep results in the kernels' own layout
+    # between the matmuls and the attention. The video models (Wan, MiniMax-H3) keep the prefetch from
+    # storage of stable-diffusion.cpp.
+    stable-diffusion.cpp-stream-ahead.patch
 )
 apply_local_patches("${SDCPP_DIR}/ggml"
     ggml.patch
@@ -86,6 +102,17 @@ apply_local_patches("${SDCPP_DIR}/ggml"
     # DMA writes the results of many ops past the DSP's cache, but only the inputs of an op were cleaned. Lines of an
     # older tensor in the memory of the output that were still dirty could be written back later, over the result.
     ggml-hexagon-stale-cache.patch
+    # Flash attention on HMX with a faster softmax and data path.
+    ggml-hexagon-fast-flash-attn.patch
+    # GroupNorm of the VAE with HVX on all threads, faster repacking of ConvRot weights.
+    ggml-hexagon-fast-vae-load.patch
+    # Steps around a matmul in one pass: LayerNorm + scale + shift (NORM_MODULATE), QK norm + RoPE for both ways to
+    # pair the columns, and the ConvRot matmul with norm, RoPE, GELU or SwiGLU in its data path. Also what loading in
+    # the background needs, such as buffers that can give up their memory and get it back.
+    ggml-hexagon-fused-ops.patch
+    # A lost wakeup in the DSP's worker queue (a model could stop for good), wrong vectors in ConvRot matmuls and
+    # convolutions before v79, and an error instead of waiting forever for a DSP that does not answer.
+    ggml-hexagon-dsp-fixes.patch
 )
 
 set(GGML_HEXAGON ON CACHE BOOL "" FORCE)

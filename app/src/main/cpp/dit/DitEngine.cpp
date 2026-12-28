@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "core/file_readahead.h"
 #include "ggml-backend.h"
 #include "stable-diffusion.h"
 #include "VideoWriter.h"
@@ -83,6 +84,9 @@ void image_to_rgb(const sd_image_t &image, size_t pixel_count, uint8_t *rgb) {
 }  // namespace
 
 struct dit_ctx {
+  // Reads the DiT file into the page cache while the text encoder runs: its weights are only loaded
+  // inside the first sampling step.
+  sd::FileReadahead readahead;
   sd_ctx_t *sd = nullptr;
   dit_model_kind kind = DIT_MODEL_Z_IMAGE;
   std::string last_error;
@@ -251,6 +255,14 @@ bool htp_auto_budget(const dit_ctx_params *params, HtpAutoBudget *out) {
   return true;
 }
 
+// Same rule as sd_fast_kernel_enabled() in stable-diffusion.cpp: the single switch wins over
+// LOCALDREAM_FAST_KERNELS, and unset means on.
+bool fast_switch_enabled(const char *name) {
+  const char *value = std::getenv(name);
+  if (!value || !value[0]) value = std::getenv("LOCALDREAM_FAST_KERNELS");
+  return !value || !value[0] || std::strcmp(value, "0") != 0;
+}
+
 // Check for a lost queue or a sticky DSP error. Only v73 reports these here.
 // Other backends (or a ggml-hexagon without the hook) read as "not lost".
 bool htp_session_lost(const std::string &dev_name) {
@@ -327,6 +339,11 @@ dit_ctx *engine_create(const dit_ctx_params *params) {
     g_create_error = "new_sd_ctx failed";
     delete ctx;
     return nullptr;
+  }
+  if (params->kind == DIT_MODEL_ANIMA && fast_switch_enabled("LOCALDREAM_FAST_LOAD")) {
+    std::error_code ec;
+    const auto bytes = std::filesystem::file_size(params->diffusion_model_path, ec);
+    if (!ec) ctx->readahead.request({{params->diffusion_model_path, 0, bytes}});
   }
   return ctx;
 }

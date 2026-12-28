@@ -1,0 +1,756 @@
+diff --git a/src/core/file_readahead.h b/src/core/file_readahead.h
+new file mode 100644
+index 0000000..7ca925e
+--- /dev/null
++++ b/src/core/file_readahead.h
+@@ -0,0 +1,118 @@
++#ifndef __SD_CORE_FILE_READAHEAD_H__
++#define __SD_CORE_FILE_READAHEAD_H__
++
++#include <algorithm>
++#include <condition_variable>
++#include <cstdint>
++#include <deque>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++#ifndef _WIN32
++#include <fcntl.h>
++#include <unistd.h>
++#endif
++
++namespace sd {
++    struct FileRange {
++        std::string path;
++        uint64_t offset = 0;
++        uint64_t size   = 0;
++    };
++
++    // Brings file ranges into the page cache on background threads, so that storage works while the
++    // device computes. It really reads (into a scratch buffer): one posix_fadvise(WILLNEED) is cut to
++    // the read-ahead limit of the storage device, often a few hundred KB.
++    class FileReadahead {
++    public:
++        ~FileReadahead() {
++            {
++                std::lock_guard<std::mutex> lock(mutex_);
++                stop_ = true;
++                queue_.clear();
++            }
++            cv_.notify_all();
++            for (auto& thread : threads_) {
++                thread.join();
++            }
++        }
++
++        // Replaces what is still waiting.
++        void request(const std::vector<FileRange>& ranges) {
++#ifndef _WIN32
++            {
++                std::lock_guard<std::mutex> lock(mutex_);
++                queue_.clear();
++                for (const auto& range : ranges) {
++                    for (uint64_t done = 0; done < range.size; done += CHUNK) {
++                        queue_.push_back({range.path, range.offset + done, std::min<uint64_t>(CHUNK, range.size - done)});
++                    }
++                }
++                while (!queue_.empty() && threads_.size() < THREADS) {
++                    threads_.emplace_back([this] { run(); });
++                }
++            }
++            cv_.notify_all();
++#else
++            (void)ranges;
++#endif
++        }
++
++        void clear() {
++            std::lock_guard<std::mutex> lock(mutex_);
++            queue_.clear();
++        }
++
++    private:
++        static constexpr uint64_t CHUNK  = 2 * 1024 * 1024;
++        static constexpr size_t THREADS = 3;
++
++        std::mutex mutex_;
++        std::condition_variable cv_;
++        std::deque<FileRange> queue_;
++        std::vector<std::thread> threads_;
++        bool stop_ = false;
++
++#ifndef _WIN32
++        void run() {
++            std::vector<char> scratch(CHUNK);
++            std::string path;
++            int fd = -1;
++            while (true) {
++                FileRange range;
++                {
++                    std::unique_lock<std::mutex> lock(mutex_);
++                    cv_.wait(lock, [this] { return stop_ || !queue_.empty(); });
++                    if (stop_) {
++                        break;
++                    }
++                    range = std::move(queue_.front());
++                    queue_.pop_front();
++                }
++                if (fd < 0 || path != range.path) {
++                    if (fd >= 0) {
++                        close(fd);
++                    }
++                    path = range.path;
++                    fd   = open(path.c_str(), O_RDONLY | O_CLOEXEC);
++                }
++                for (uint64_t done = 0; fd >= 0 && done < range.size;) {
++                    const ssize_t n = pread(fd, scratch.data(), range.size - done, static_cast<off_t>(range.offset + done));
++                    if (n <= 0) {
++                        break;
++                    }
++                    done += static_cast<uint64_t>(n);
++                }
++            }
++            if (fd >= 0) {
++                close(fd);
++            }
++        }
++#endif
++    };
++}
++
++#endif  // __SD_CORE_FILE_READAHEAD_H__
+diff --git a/src/core/ggml_extend.cpp b/src/core/ggml_extend.cpp
+index 8a085ec..470bb0d 100644
+--- a/src/core/ggml_extend.cpp
++++ b/src/core/ggml_extend.cpp
+@@ -544,7 +544,9 @@ static ggml_tensor* ggml_ext_flash_attn_fast(ggml_context* ctx,
+     const int64_t d_head = skip_reshape ? v->ne[0] : q->ne[0] / n_head;
+     const int64_t L_q    = q->ne[1];
+     const int64_t L_k    = k->ne[1];
+-    if (!ggml_is_contiguous(q) || !ggml_is_contiguous(k) || !ggml_is_contiguous(v) ||
++    // heads that are apart already may be views of longer ones
++    const bool contiguous = skip_reshape || (ggml_is_contiguous(q) && ggml_is_contiguous(k));
++    if (!contiguous || !ggml_is_contiguous(v) ||
+         ggml_nelements(q) != d_head * n_head * L_q || ggml_nelements(k) != d_head * n_head * L_k ||
+         ggml_nelements(v) != d_head * n_head * L_k) {
+         return nullptr;
+@@ -583,6 +585,12 @@ ggml_tensor* ggml_ext_attention_ext(ggml_context* ctx,
+         if (out != nullptr) {
+             return out;
+         }
++        if (skip_reshape) {
++            // the paths below expect copies, not views
++            q = ggml_is_contiguous(q) ? q : ggml_cont(ctx, q);
++            k = ggml_is_contiguous(k) ? k : ggml_cont(ctx, k);
++            v = ggml_is_contiguous(v) ? v : ggml_cont(ctx, v);
++        }
+     }
+ 
+     int64_t L_q;
+diff --git a/src/core/segment_weight_pipeline.cpp b/src/core/segment_weight_pipeline.cpp
+index f769794..127d8a4 100644
+--- a/src/core/segment_weight_pipeline.cpp
++++ b/src/core/segment_weight_pipeline.cpp
+@@ -162,7 +162,16 @@ namespace sd {
+             return;
+         }
+         if (!residency.async_prefetch_supported) {
+-            disable();
++            // Weights that load straight from the file: let storage work during this segment.
++            std::vector<ggml_tensor*> ahead;
++            size_t segment = next_segment;
++            for (int i = 0; i < READAHEAD_SEGMENTS && segment != SIZE_MAX; ++i) {
++                ahead.insert(ahead.end(), segment_params_[segment].begin(), segment_params_[segment].end());
++                segment = next_parameter_segment(segment);
++            }
++            if (!manager->readahead_params(ahead)) {
++                disable();
++            }
+             return;
+         }
+ 
+diff --git a/src/core/segment_weight_pipeline.h b/src/core/segment_weight_pipeline.h
+index 598bf9f..abb3829 100644
+--- a/src/core/segment_weight_pipeline.h
++++ b/src/core/segment_weight_pipeline.h
+@@ -31,6 +31,8 @@ namespace sd {
+         size_t queued_segment_ = SIZE_MAX;
+         bool enabled_          = true;
+ 
++        static constexpr int READAHEAD_SEGMENTS = 3;
++
+         size_t next_parameter_segment(size_t segment_index) const;
+         std::vector<std::vector<ggml_tensor*>> preferred_eviction_order() const;
+         void disable();
+diff --git a/src/device_residency_manager.h b/src/device_residency_manager.h
+index 0a2a889..e334cf6 100644
+--- a/src/device_residency_manager.h
++++ b/src/device_residency_manager.h
+@@ -65,6 +65,9 @@ struct DeviceResidencyManager {
+     virtual WeightPrefetchResult prefetch_params(
+         uintptr_t owner_id,
+         const std::vector<ggml_tensor*>& tensors)                                     = 0;
++    // Start reading weights that are neither loaded nor kept in RAM into the page cache; false if this
++    // manager does not do that. A hint: nothing has to wait for it.
++    virtual bool readahead_params(const std::vector<ggml_tensor*>& tensors) { return false; }
+     virtual bool activate_prefetched_params(uintptr_t owner_id,
+                                             const std::vector<ggml_tensor*>& tensors) = 0;
+     virtual void clear_prefetched_params(uintptr_t owner_id)                          = 0;
+diff --git a/src/model/common/ggml_block.hpp b/src/model/common/ggml_block.hpp
+index 9af2770..1f51dcd 100644
+--- a/src/model/common/ggml_block.hpp
++++ b/src/model/common/ggml_block.hpp
+@@ -1006,7 +1006,7 @@ public:
+         return x;
+     }
+ 
+-    ggml_tensor* try_forward_rope(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* theta) {
++    ggml_tensor* try_forward_rope(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* theta, ggml_type type = GGML_TYPE_F32, bool fast = false) {
+         if (ctx->backend == nullptr) {
+             return nullptr;
+         }
+diff --git a/src/model/diffusion/qwen_image_2_1.hpp b/src/model/diffusion/qwen_image_2_1.hpp
+index 764d302..a45285e 100644
+--- a/src/model/diffusion/qwen_image_2_1.hpp
++++ b/src/model/diffusion/qwen_image_2_1.hpp
+@@ -5,6 +5,23 @@
+ 
+ namespace Qwen {
+ 
++    // LOCALDREAM_FAST_KERNELS=0 or a single variable set to 0 brings back the previous ops or kernel.
++    struct FastKernels21 {
++        bool modulate = sd_fast_kernel_enabled("LOCALDREAM_FAST_MODULATE");  // LayerNorm + modulate in one op
++        bool qknorm   = sd_fast_kernel_enabled("LOCALDREAM_FAST_QKNORM");    // DMA kernel for QK norm + RoPE
++        bool swiglu   = sd_fast_kernel_enabled("LOCALDREAM_FAST_GELU");      // SwiGLU in the ConvRot matmul
++        bool attn     = sd_fast_kernel_enabled("LOCALDREAM_FAST_ATTN");      // flash attention that takes f32 views
++    };
++
++    __STATIC_INLINE__ const FastKernels21& fast_kernels_21() {
++        static const FastKernels21 kernels = [] {
++            FastKernels21 k;
++            LOG_INFO("qwen image 2.1 fast kernels: modulate=%d qknorm=%d swiglu=%d attn=%d", k.modulate, k.qknorm, k.swiglu, k.attn);
++            return k;
++        }();
++        return kernels;
++    }
++
+     struct QwenImage21Config {
+         int64_t in_channels       = 64;
+         int64_t out_channels      = 64;
+@@ -176,8 +193,10 @@ namespace Qwen {
+             auto v              = project("to_v");
+             auto q_norm         = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_q"]);
+             auto k_norm         = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_k"]);
+-            auto q_norm_rope    = q_norm->try_forward_rope(ctx, q, pe);
+-            auto k_norm_rope    = k_norm->try_forward_rope(ctx, k, pe);
++            const bool fast_norm = fast_kernels_21().qknorm;
++            auto q_norm_rope     = q_norm->try_forward_rope(ctx, q, pe, GGML_TYPE_F32, fast_norm);
++            // flash attention takes k as f16
++            auto k_norm_rope     = k_norm->try_forward_rope(ctx, k, pe, fast_norm && ctx->flash_attn_enabled ? GGML_TYPE_F16 : GGML_TYPE_F32, fast_norm);
+             q                   = q_norm_rope != nullptr ? q_norm_rope : Rope::apply_rope(ctx->ggml_ctx, q_norm->forward(ctx, q), pe);
+             k                   = k_norm_rope != nullptr ? k_norm_rope : Rope::apply_rope(ctx->ggml_ctx, k_norm->forward(ctx, k), pe);
+             ggml_tensor* result = x;
+@@ -185,10 +204,15 @@ namespace Qwen {
+             std::vector<ggml_tensor*> outputs;
+             for (size_t i = 0; i < segments.size(); ++i) {
+                 const auto& segment = segments[i];
+-                auto sq             = ggml_ext_slice(ctx->ggml_ctx, q, 1, segment.start, segment.end);
+-                auto sk             = ggml_ext_slice(ctx->ggml_ctx, k, 1, 0, segment.end);
+-                auto sv             = ggml_ext_slice(ctx->ggml_ctx, v, 2, 0, segment.end);
+-                auto out            = ggml_ext_attention_ext(ctx->ggml_ctx, ctx->backend, sq, sk, sv, heads, masks[i], true, ctx->flash_attn_enabled);
++                // The fast attention kernel reads views; the other one needs copies.
++                const bool fast = fast_kernels_21().attn && masks[i] == nullptr;
++                auto part       = [&](ggml_tensor* t, int dim, int64_t start) {
++                    return fast && start == 0 && segment.end == t->ne[dim] ? t : ggml_ext_slice(ctx->ggml_ctx, t, dim, start, segment.end, !fast);
++                };
++                auto sq = part(q, 1, segment.start);
++                auto sk = part(k, 1, 0);
++                auto sv = part(v, 2, 0);
++                auto out            = ggml_ext_attention_ext(ctx->ggml_ctx, ctx->backend, sq, sk, sv, heads, masks[i], true, ctx->flash_attn_enabled, 1.0f, fast);
+                 outputs.push_back(out);
+                 if (use_set_rows) {
+                     auto indices = ggml_ext_slice(ctx->ggml_ctx, token_indices, 0, segment.start, segment.end);
+@@ -266,6 +290,28 @@ namespace Qwen {
+             return ggml_concat(ctx->ggml_ctx, prefix, target, 1);
+         }
+ 
++        // norm (without weights) followed by modulate() without a gate
++        static ggml_tensor* norm_modulate(GGMLRunnerContext* ctx,
++                                          const std::shared_ptr<LayerNorm>& norm,
++                                          ggml_tensor* x,
++                                          ggml_tensor* params,
++                                          ggml_tensor* token_indices,
++                                          int64_t prefix_length,
++                                          ggml_tensor* zero_shift) {
++            if (fast_kernels_21().modulate && ctx->backend != nullptr && zero_shift != nullptr &&
++                x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) {
++                auto rows = ggml_ext_chunk(ctx->ggml_ctx, params, 2, 1);
++                auto out  = prefix_length == 0
++                                ? ggml_norm_modulate(ctx->ggml_ctx, x, rows[0], zero_shift, 1e-6f)
++                                : ggml_norm_modulate_split(ctx->ggml_ctx, x, rows[1], zero_shift,
++                                                           prefix_length, rows[0], zero_shift, 1e-6f);
++                if (ggml_backend_supports_op(ctx->backend, out)) {
++                    return out;
++                }
++            }
++            return modulate(ctx, norm->forward(ctx, x), params, token_indices, prefix_length, zero_shift);
++        }
++
+         static ggml_tensor* gated_residual(GGMLRunnerContext* ctx,
+                                            ggml_tensor* base,
+                                            ggml_tensor* branch,
+@@ -295,24 +341,35 @@ namespace Qwen {
+                              ggml_tensor* zero_shift,
+                              const QwenImage21Layout& layout,
+                              const std::vector<ggml_tensor*>& masks) {
+-            auto h    = std::dynamic_pointer_cast<LayerNorm>(blocks["img_norm1"])->forward(ctx, x);
+-            h         = modulate(ctx, h, modulation[0], token_indices, layout.prefix_length, zero_shift);
++            auto h    = norm_modulate(ctx, std::dynamic_pointer_cast<LayerNorm>(blocks["img_norm1"]), x, modulation[0],
++                                      token_indices, layout.prefix_length, zero_shift);
+             h         = std::dynamic_pointer_cast<QwenImage21Attention>(blocks["attn"])->forward(ctx, h, pe, token_indices, layout.segments, masks);
+             x         = gated_residual(ctx, x, h, modulation[1], token_indices, layout.prefix_length);
+-            h         = std::dynamic_pointer_cast<LayerNorm>(blocks["img_norm2"])->forward(ctx, x);
+-            h         = modulate(ctx, h, modulation[2], token_indices, layout.prefix_length, zero_shift);
+-            ggml_tensor* gate;
++            h         = norm_modulate(ctx, std::dynamic_pointer_cast<LayerNorm>(blocks["img_norm2"]), x, modulation[2],
++                                      token_indices, layout.prefix_length, zero_shift);
++            ggml_tensor* gate = nullptr;
+             auto fused = blocks.find("img_mlp.gate_up");
+             if (fused != blocks.end()) {
+                 auto gate_up = std::dynamic_pointer_cast<Linear>(fused->second)->forward(ctx, h);
+-                auto parts   = ggml_ext_chunk(ctx->ggml_ctx, gate_up, 2, 0);
+-                gate         = parts[0];
+-                h            = parts[1];
++                h            = nullptr;
++                if (fast_kernels_21().swiglu && ctx->backend != nullptr && gate_up->op == GGML_OP_MUL_MAT_CONVROT) {
++                    h = ggml_mul_mat_convrot_swiglu(ctx->ggml_ctx, gate_up);
++                    if (!ggml_backend_supports_op(ctx->backend, h)) {
++                        h = nullptr;
++                    }
++                }
++                if (h == nullptr) {
++                    auto parts = ggml_ext_chunk(ctx->ggml_ctx, gate_up, 2, 0);
++                    gate       = parts[0];
++                    h          = parts[1];
++                }
+             } else {
+                 gate = std::dynamic_pointer_cast<Linear>(blocks["img_mlp.gate_layer"])->forward(ctx, h);
+                 h    = std::dynamic_pointer_cast<Linear>(blocks["img_mlp.proj"])->forward(ctx, h);
+             }
+-            h         = ggml_mul(ctx->ggml_ctx, h, ggml_silu(ctx->ggml_ctx, gate));
++            if (gate != nullptr) {
++                h = ggml_mul(ctx->ggml_ctx, h, ggml_silu(ctx->ggml_ctx, gate));
++            }
+             h         = std::dynamic_pointer_cast<Linear>(blocks["img_mlp.out"])->forward(ctx, h);
+             return gated_residual(ctx, x, h, modulation[3], token_indices, layout.prefix_length);
+         }
+diff --git a/src/model_loader.h b/src/model_loader.h
+index c5866b2..57b60fd 100644
+--- a/src/model_loader.h
++++ b/src/model_loader.h
+@@ -91,6 +91,17 @@ protected:
+     bool init_from_diffusers_file(const std::string& file_path, const std::string& prefix = "");
+ 
+ public:
++    // Where the bytes of a tensor are on disk; false if they cannot be read with one plain read.
++    bool plain_file_range(const TensorStorage& source, std::string& path, uint64_t& offset, uint64_t& size) const {
++        if (source.index_in_zip >= 0 || source.file_index >= file_paths_.size()) {
++            return false;
++        }
++        path   = file_paths_[source.file_index];
++        offset = source.offset;
++        size   = static_cast<uint64_t>(source.nbytes_to_read());
++        return true;
++    }
++
+     ModelLoader();
+ 
+     bool add_file(const std::string& path, const std::string& prefix = "", FileId* id = nullptr, bool force = false, FileScope scope = FileScope::Catalog);
+diff --git a/src/model_manager.cpp b/src/model_manager.cpp
+index 7a4c85d..29b9cf8 100644
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -324,6 +324,7 @@ bool ModelManager::unregister_tensor_states(const std::unordered_set<TensorState
+     }
+ 
+     clear_all_prefetched_params();
++    drop_parked_blocks();
+     release_compute_staging_blocks(false, &target_states);
+ 
+     std::vector<ParamsStorageBlock*> storage_blocks_to_release;
+@@ -437,6 +438,13 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
+             need_load.push_back(state);
+         }
+     }
++    if (!parked_blocks_.empty() && !need_load.empty()) {
++        unpark_params(need_load);
++        need_load.erase(std::remove_if(need_load.begin(), need_load.end(), [](const TensorState* state) {
++                            return state->loaded_to_params_backend;
++                        }),
++                        need_load.end());
++    }
+     if (need_load.empty()) {
+         return true;
+     }
+@@ -1113,6 +1121,7 @@ void ModelManager::free_params_storage_block(ParamsStorageBlock& block) {
+         block.buffer = nullptr;
+     }
+     block.mmap_tensor_stores.clear();
++    block.host_copy.reset();
+ 
+     for (TensorState* state : block.states) {
+         if (state == nullptr || state->tensor == nullptr) {
+@@ -1129,7 +1138,8 @@ void ModelManager::free_params_storage_block(ParamsStorageBlock& block) {
+ }
+ 
+ void ModelManager::release_params_storage_blocks(bool force,
+-                                                 const std::unordered_set<TensorState*>* target_states) {
++                                                 const std::unordered_set<TensorState*>* target_states,
++                                                 bool may_park) {
+     struct ReleaseStats {
+         size_t bytes   = 0;
+         size_t tensors = 0;
+@@ -1163,7 +1173,9 @@ void ModelManager::release_params_storage_blocks(bool force,
+                 stats.tensors += block->states.size();
+                 ++stats.blocks;
+             }
+-            free_params_storage_block(*block);
++            if (!may_park || !park_params_storage_block(*block)) {
++                free_params_storage_block(*block);
++            }
+             it = params_storage_blocks_.erase(it);
+         } else {
+             ++it;
+@@ -1199,6 +1211,8 @@ void ModelManager::release_all() {
+     }
+     release_compute_staging_blocks(true);
+     release_params_storage_blocks(true);
++    file_readahead_.clear();
++    drop_parked_blocks();
+ }
+ 
+ ggml_tensor* ModelManager::resolve_param_tensor(ggml_tensor* tensor) const {
+@@ -1250,6 +1264,12 @@ bool ModelManager::assign_compute_backend(const std::vector<ggml_tensor*>& tenso
+     }
+ 
+     clear_all_prefetched_params();
++    for (TensorState* state : required_states) {
++        if (state != nullptr && state->compute_backend != compute_backend) {
++            drop_parked_blocks();
++            break;
++        }
++    }
+     for (TensorState* state : required_states) {
+         if (state == nullptr || state->tensor == nullptr) {
+             continue;
+@@ -1525,6 +1545,8 @@ void ModelManager::evict_compute_backend_params(const std::vector<ggml_tensor*>&
+         }
+     }
+     release_params_storage_blocks(false, &target_states);
++    file_readahead_.clear();
++    drop_parked_blocks(&target_states);
+ }
+ WeightResidencyInfo ModelManager::inspect_compute_backend_params(
+     const std::vector<ggml_tensor*>& tensors) const {
+@@ -1717,7 +1739,7 @@ bool ModelManager::ensure_compute_backend_capacity(
+     };
+     auto release_eviction_states = [&]() {
+         release_compute_staging_blocks(false, &eviction_states);
+-        release_params_storage_blocks(false, &eviction_states);
++        release_params_storage_blocks(false, &eviction_states, true);
+         return fits();
+     };
+ 
+diff --git a/src/model_manager.h b/src/model_manager.h
+index 101e647..67dc347 100644
+--- a/src/model_manager.h
++++ b/src/model_manager.h
+@@ -10,6 +10,7 @@
+ #include <unordered_set>
+ #include <vector>
+ 
++#include "core/file_readahead.h"
+ #include "device_residency_manager.h"
+ #include "model_component.h"
+ #include "model_loader.h"
+@@ -63,6 +64,21 @@ private:
+         ggml_backend_buffer_t buffer = nullptr;
+         std::vector<MmapTensorStore> mmap_tensor_stores;
+         std::vector<TensorState*> states;
++        // The buffer's bytes in the device layout, kept once the block was evicted for the first time.
++        std::shared_ptr<uint8_t> host_copy;
++    };
++
++    // Evicted weights of which only the host copy is left; the buffer has given up its memory.
++    struct ParkedBlock {
++        struct TensorData {
++            TensorState* state            = nullptr;
++            ggml_backend_buffer_t buffer = nullptr;
++            size_t offset                 = 0;
++            void* extra                   = nullptr;
++        };
++        ggml_backend_buffer_t buffer = nullptr;
++        std::shared_ptr<uint8_t> host_copy;
++        std::vector<TensorData> tensors;
+     };
+ 
+     struct ComputeStagingBlock {
+@@ -92,6 +108,8 @@ private:
+     std::map<const ggml_tensor*, TensorState*> tensor_states_by_tensor_;
+     std::vector<std::unique_ptr<ParamsStorageBlock>> params_storage_blocks_;
+     std::vector<std::unique_ptr<ComputeStagingBlock>> compute_staging_blocks_;
++    std::vector<ParkedBlock> parked_blocks_;
++    sd::FileReadahead file_readahead_;
+     std::map<ggml_backend_t, ggml_backend_buffer_type_t> split_buffer_types_;
+     std::map<ggml_backend_buffer_type_t, std::vector<std::pair<ggml_backend_t, size_t>>> split_buffer_devices_;
+     std::map<uintptr_t, std::unique_ptr<PrefetchBlock>> prefetch_blocks_;
+@@ -161,7 +179,11 @@ private:
+     void release_compute_staging_blocks(bool force                                            = false,
+                                         const std::unordered_set<TensorState*>* target_states = nullptr);
+     void release_params_storage_blocks(bool force                                            = false,
+-                                       const std::unordered_set<TensorState*>* target_states = nullptr);
++                                       const std::unordered_set<TensorState*>* target_states = nullptr,
++                                       bool may_park                                         = false);
++    bool park_params_storage_block(ParamsStorageBlock& block);
++    void unpark_params(const std::vector<TensorState*>& states);
++    void drop_parked_blocks(const std::unordered_set<TensorState*>* target_states = nullptr);
+     void free_compute_staging_block(ComputeStagingBlock& block);
+     void free_params_storage_block(ParamsStorageBlock& block);
+     void erase_params_storage_block(ParamsStorageBlock* block);
+@@ -271,6 +293,7 @@ public:
+                                        const std::vector<ggml_tensor*>& required_params) const override;
+     bool segmented_compute_enabled() const override { return !segmented_compute_disabled_; }
+     bool prefetch_enabled() const override { return !prefetch_disabled_; }
++    bool readahead_params(const std::vector<ggml_tensor*>& tensors) override;
+     void release_compute_backend_params(const std::vector<ggml_tensor*>& tensors) override;
+     void evict_compute_backend_params(const std::vector<ggml_tensor*>& tensors) override;
+     WeightResidencyInfo inspect_compute_backend_params(
+diff --git a/src/model_manager_files.cpp b/src/model_manager_files.cpp
+index 966a1e8..3ad77fc 100644
+--- a/src/model_manager_files.cpp
++++ b/src/model_manager_files.cpp
+@@ -18,6 +18,7 @@ static bool same_tensor_source(const TensorStorage& a, const TensorStorage& b) {
+ 
+ void ModelManager::invalidate_sources(const std::unordered_set<TensorState*>& states) {
+     auto affected = states;
++    drop_parked_blocks(&states);
+     for (const auto& block : params_storage_blocks_) {
+         if (std::any_of(block->states.begin(), block->states.end(), [&](TensorState* state) { return states.count(state) != 0; })) {
+             affected.insert(block->states.begin(), block->states.end());
+diff --git a/src/model_manager_parking.cpp b/src/model_manager_parking.cpp
+new file mode 100644
+index 0000000..b31a4a4
+--- /dev/null
++++ b/src/model_manager_parking.cpp
+@@ -0,0 +1,208 @@
++#include "model_manager.h"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <new>
++#include <thread>
++
++#include "core/util.h"
++
++// A diffusion model runs once per step. When its weights do not fit the device's address space, the
++// segments at its end are evicted and loaded again in every step. Keep a copy of them in RAM instead,
++// already in the device layout, and read ahead what does have to come from the file.
++// LOCALDREAM_FAST_STREAM=0 turns both off.
++static bool fast_stream_enabled() {
++    static const bool enabled = sd_fast_kernel_enabled("LOCALDREAM_FAST_STREAM");
++    return enabled;
++}
++
++// RAM that has to stay available for the rest of the system while weights are parked.
++static size_t parking_min_available_bytes() {
++    static const size_t bytes = [] {
++        const char* value = std::getenv("LOCALDREAM_PARK_MIN_FREE_MIB");
++        const long mib    = value != nullptr && value[0] != '\0' ? std::atol(value) : 1536;
++        return static_cast<size_t>(std::max(0L, mib)) << 20;
++    }();
++    return bytes;
++}
++
++static size_t available_ram_bytes() {
++    size_t kib = 0;
++    if (FILE* file = std::fopen("/proc/meminfo", "r")) {
++        char line[128];
++        while (std::fgets(line, sizeof(line), file) != nullptr) {
++            if (std::sscanf(line, "MemAvailable: %zu kB", &kib) == 1) {
++                break;
++            }
++        }
++        std::fclose(file);
++    }
++    return kib << 10;
++}
++
++using hexagon_buffer_fn = bool (*)(ggml_backend_buffer_t);
++
++static hexagon_buffer_fn hexagon_buffer_proc(ggml_backend_buffer_t buffer, const char* name) {
++    ggml_backend_dev_t device = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buffer));
++    if (device == nullptr) {
++        return nullptr;
++    }
++    return reinterpret_cast<hexagon_buffer_fn>(
++        ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(device), name));
++}
++
++static void parallel_copy(uint8_t* dst, const uint8_t* src, size_t size) {
++    constexpr size_t THREADS = 4;
++    const size_t part        = (size / THREADS + 4095) & ~static_cast<size_t>(4095);
++    std::vector<std::thread> threads;
++    for (size_t offset = part; part > 0 && offset < size; offset += part) {
++        threads.emplace_back([=] { std::memcpy(dst + offset, src + offset, std::min(part, size - offset)); });
++    }
++    std::memcpy(dst, src, std::min(part, size));
++    for (auto& thread : threads) {
++        thread.join();
++    }
++}
++
++// On success the block has given up its buffer and its states count as not loaded.
++bool ModelManager::park_params_storage_block(ParamsStorageBlock& block) {
++    if (!fast_stream_enabled() || block.buffer == nullptr || !block.mmap_tensor_stores.empty() || !loras_.empty()) {
++        return false;
++    }
++    for (const TensorState* state : block.states) {
++        if (state == nullptr || state->tensor == nullptr || state->applied_lora_epoch != UINT64_MAX ||
++            (state->component != ModelComponent::Diffusion && state->component != ModelComponent::HighNoiseDiffusion)) {
++            return false;
++        }
++    }
++    const auto park = hexagon_buffer_proc(block.buffer, "ggml_backend_hexagon_buffer_park");
++    if (park == nullptr) {
++        return false;
++    }
++    const size_t available = available_ram_bytes();
++    if (available < parking_min_available_bytes()) {
++        LOG_INFO("[timing] params: not kept in RAM, only %zu MiB available", available >> 20);
++        if (available < parking_min_available_bytes() / 2) {
++            drop_parked_blocks();
++        }
++        return false;
++    }
++    const auto* base  = static_cast<const uint8_t*>(ggml_backend_buffer_get_base(block.buffer));
++    const size_t size = ggml_backend_buffer_get_size(block.buffer);
++    if (block.host_copy == nullptr) {
++        const int64_t start = ggml_time_us();
++        block.host_copy.reset(new (std::nothrow) uint8_t[size], std::default_delete<uint8_t[]>());
++        if (block.host_copy == nullptr) {
++            return false;
++        }
++        parallel_copy(block.host_copy.get(), base, size);
++        LOG_INFO("[timing] params: %zu tensors (%zu MiB) copied to RAM in %.1f ms",
++                 block.states.size(), size >> 20, (ggml_time_us() - start) / 1000.0);
++    }
++
++    ParkedBlock parked;
++    parked.buffer    = block.buffer;
++    parked.host_copy = block.host_copy;
++    parked.tensors.reserve(block.states.size());
++    for (TensorState* state : block.states) {
++        parked.tensors.push_back({state, state->tensor->buffer,
++                                  static_cast<size_t>(static_cast<const uint8_t*>(state->tensor->data) - base),
++                                  state->tensor->extra});
++    }
++    if (!park(block.buffer)) {
++        return false;
++    }
++    parked_blocks_.push_back(std::move(parked));
++    block.buffer = nullptr;            // now owned by the parked block
++    free_params_storage_block(block);  // resets the tensors
++    return true;
++}
++
++// Bring back the parked blocks that hold only tensors of this request. A block that overlaps it in part is
++// dropped: those tensors are about to be loaded from the file.
++void ModelManager::unpark_params(const std::vector<TensorState*>& states) {
++    const std::unordered_set<TensorState*> wanted(states.begin(), states.end());
++    const int64_t start = ggml_time_us();
++    size_t tensors      = 0;
++    size_t bytes        = 0;
++    for (auto it = parked_blocks_.begin(); it != parked_blocks_.end();) {
++        const size_t hits = static_cast<size_t>(std::count_if(it->tensors.begin(), it->tensors.end(), [&](const auto& entry) {
++            return wanted.count(entry.state) != 0;
++        }));
++        if (hits == 0) {
++            ++it;
++            continue;
++        }
++        const auto unpark = hexagon_buffer_proc(it->buffer, "ggml_backend_hexagon_buffer_unpark");
++        if (hits != it->tensors.size() || unpark == nullptr || !unpark(it->buffer)) {
++            ggml_backend_buffer_free(it->buffer);
++            it = parked_blocks_.erase(it);
++            continue;
++        }
++        auto* base = static_cast<uint8_t*>(ggml_backend_buffer_get_base(it->buffer));
++        parallel_copy(base, it->host_copy.get(), ggml_backend_buffer_get_size(it->buffer));
++        auto block       = std::make_unique<ParamsStorageBlock>();
++        block->buffer    = it->buffer;
++        block->host_copy = it->host_copy;
++        for (const auto& entry : it->tensors) {
++            entry.state->tensor->buffer            = entry.buffer;
++            entry.state->tensor->data              = base + entry.offset;
++            entry.state->tensor->extra             = entry.extra;
++            entry.state->loaded_to_params_backend = true;
++            block->states.push_back(entry.state);
++        }
++        tensors += it->tensors.size();
++        bytes += ggml_backend_buffer_get_size(it->buffer);
++        params_storage_blocks_.push_back(std::move(block));
++        it = parked_blocks_.erase(it);
++    }
++    if (tensors > 0) {
++        LOG_INFO("[timing] params: %zu tensors (%zu MiB) restored from RAM in %.1f ms",
++                 tensors, bytes >> 20, (ggml_time_us() - start) / 1000.0);
++    }
++}
++
++void ModelManager::drop_parked_blocks(const std::unordered_set<TensorState*>* target_states) {
++    for (auto it = parked_blocks_.begin(); it != parked_blocks_.end();) {
++        if (target_states == nullptr ||
++            std::any_of(it->tensors.begin(), it->tensors.end(), [&](const auto& entry) {
++                return target_states->count(entry.state) != 0;
++            })) {
++            ggml_backend_buffer_free(it->buffer);
++            it = parked_blocks_.erase(it);
++        } else {
++            ++it;
++        }
++    }
++}
++
++bool ModelManager::readahead_params(const std::vector<ggml_tensor*>& tensors) {
++    if (!fast_stream_enabled() || enable_mmap_) {
++        return false;
++    }
++    std::vector<TensorState*> states;
++    if (!resolve_required_tensor_states(tensors, states)) {
++        return false;
++    }
++    std::unordered_set<const TensorState*> parked;
++    for (const auto& block : parked_blocks_) {
++        for (const auto& entry : block.tensors) {
++            parked.insert(entry.state);
++        }
++    }
++    std::vector<sd::FileRange> ranges;
++    for (const TensorState* state : states) {
++        if (state == nullptr || state->loaded_to_params_backend || !state->has_source || state->source_file != 0 ||
++            parked.count(state) != 0) {
++            continue;
++        }
++        sd::FileRange range;
++        if (model_loader_.plain_file_range(state->source, range.path, range.offset, range.size)) {
++            ranges.push_back(std::move(range));
++        }
++    }
++    file_readahead_.request(ranges);
++    return true;
++}

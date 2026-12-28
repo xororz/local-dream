@@ -1,0 +1,928 @@
+diff --git a/include/ggml.h b/include/ggml.h
+index 603a95a..2e79c79 100644
+--- a/include/ggml.h
++++ b/include/ggml.h
+@@ -2753,6 +2753,12 @@ extern "C" {
+             struct ggml_tensor * a,
+             struct ggml_tensor * sinks);
+ 
++    // Lets a backend pick a faster kernel with another order of operations, so results may differ in
++    // rounding. Such a kernel may also take f32 and permuted q, k and v. Off by default.
++    GGML_API void ggml_flash_attn_ext_set_fast(
++            struct ggml_tensor * a,
++            bool                 fast);
++
+     // TODO: needs to be adapted to ggml_flash_attn_ext
+     GGML_API struct ggml_tensor * ggml_flash_attn_back(
+            struct ggml_context * ctx,
+diff --git a/src/ggml-hexagon/ggml-hexagon.cpp b/src/ggml-hexagon/ggml-hexagon.cpp
+index df622c3..194afec 100644
+--- a/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -4280,6 +4280,26 @@ static bool ggml_hexagon_flash_attn_is_hmx_eligible(
+     GGML_UNUSED(sinks);
+ }
+ 
++// The kernel ggml_flash_attn_ext_set_fast() asks for: plain attention without a mask, one KV head per
++// Q head, whole tiles per head. Checked on v73 to v79 only.
++static bool ggml_hexagon_flash_attn_is_fast_eligible(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op) {
++    const struct ggml_tensor * q = op->src[0];
++    const struct ggml_tensor * k = op->src[1];
++    const struct ggml_tensor * v = op->src[2];
++
++    const auto row_ok = [](const struct ggml_tensor * t) {
++        return (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16) && t->nb[0] == ggml_type_size(t->type) &&
++               t->ne[0] > 0 && t->ne[0] % 64 == 0;
++    };
++
++    return ggml_get_op_params_i32(op, 5) != 0 && opt_fa_select >= 2 && opt_arch < 81 &&
++           sess->n_hmx > 0 && sess->n_threads >= 2 && !op->src[3] && !op->src[4] &&
++           ggml_get_op_params_f32(op, 1) == 0.0f && ggml_get_op_params_f32(op, 2) == 0.0f &&
++           op->type == GGML_TYPE_F32 && row_ok(q) && row_ok(k) && row_ok(v) &&
++           q->ne[2] == k->ne[2] && q->ne[2] == v->ne[2] && k->ne[1] == v->ne[1] &&
++           q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1;
++}
++
+ static bool ggml_hexagon_precompute_flash_attn_params(
+     const struct ggml_hexagon_session * sess,
+     const struct ggml_tensor * op,
+@@ -4335,6 +4355,29 @@ static bool ggml_hexagon_precompute_flash_attn_params(
+     kparams->m0 = std::pow(2.0f, -(max_bias) / kparams->n_head_log2);
+     kparams->m1 = std::pow(2.0f, -(max_bias / 2.0f) / kparams->n_head_log2);
+ 
++    if (ggml_hexagon_flash_attn_is_fast_eligible(sess, op)) {
++        const bool q_f32 = q->type == GGML_TYPE_F32;
++        const bool k_f32 = k->type == GGML_TYPE_F32;
++        const bool v_f32 = v->type == GGML_TYPE_F32;
++        size_t Br = 0, Bc = 0;
++        if (hmx_fa_fast_find_chunk_size(&Br, &Bc, DK, DV, neq1, nek1, sess->vtcm_size, q_f32, k_f32, v_f32) == 0) {
++            struct hmx_fa_fast_layout L;
++            hmx_fa_fast_layout_build(&L, DK, DV, Br, Bc, q_f32, k_f32, v_f32);
++            kparams->kernel_type = HTP_FA_KERNEL_HMX_FAST;
++            kparams->Br          = Br;
++            kparams->Bc          = Bc;
++            kparams->n_kv_blocks = (nek1 + Bc - 1) / Bc;
++            kparams->n_threads   = sess->n_threads;
++            kparams->vtcm_size   = L.total_bytes;
++            return true;
++        }
++    }
++
++    // The other kernels do not convert K and V
++    if (k->type == GGML_TYPE_F32 || v->type == GGML_TYPE_F32) {
++        return false;
++    }
++
+     // Check HMX eligibility
+     const struct ggml_tensor * sinks = op->src[4];
+     if (ggml_hexagon_flash_attn_is_hmx_eligible(sess, q, k, v, sinks)) {
+@@ -4402,8 +4445,8 @@ static bool ggml_hexagon_supported_flash_attn_ext(const struct ggml_hexagon_sess
+ 
+     // Check for F16/Q8_0 support
+     if ((src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_F32) ||
+-        (src1->type != GGML_TYPE_F16 && src1->type != GGML_TYPE_Q8_0) ||
+-        (src2->type != GGML_TYPE_F16 && src2->type != GGML_TYPE_Q8_0)) {
++        (src1->type != GGML_TYPE_F16 && src1->type != GGML_TYPE_Q8_0 && src1->type != GGML_TYPE_F32) ||
++        (src2->type != GGML_TYPE_F16 && src2->type != GGML_TYPE_Q8_0 && src2->type != GGML_TYPE_F32)) {
+         return false;
+     }
+ 
+diff --git a/src/ggml-hexagon/htp-opnode.h b/src/ggml-hexagon/htp-opnode.h
+index ef7b518..03442c4 100644
+--- a/src/ggml-hexagon/htp-opnode.h
++++ b/src/ggml-hexagon/htp-opnode.h
+@@ -337,6 +337,8 @@ struct htp_opformat {
+             int32_t type = kparams->kernel_type;
+             if (type == HTP_FA_KERNEL_HMX) {
+                 path = kparams->u.hmx.pipeline ? "hmx-pipe" : "hmx-seq";
++            } else if (type == HTP_FA_KERNEL_HMX_FAST) {
++                path = "hmx-fast";
+             } else if (type == HTP_FA_KERNEL_HVX) {
+                 path = "hvx";
+             }
+diff --git a/src/ggml-hexagon/htp/flash-attn-ops.c b/src/ggml-hexagon/htp/flash-attn-ops.c
+index ef8eb83..51c8da0 100644
+--- a/src/ggml-hexagon/htp/flash-attn-ops.c
++++ b/src/ggml-hexagon/htp/flash-attn-ops.c
+@@ -2546,6 +2546,8 @@ int hmx_flash_attn_ext(struct htp_ops_context * octx) {
+     return HTP_STATUS_OK;
+ }
+ 
++#include "hmx-flash-attn-fast.h"
++
+ int op_flash_attn_ext(struct htp_ops_context * octx) {
+     const struct htp_tensor * q    = octx->src[0];
+     const struct htp_tensor * k    = octx->src[1];
+@@ -2553,6 +2555,12 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
+     const struct htp_tensor * mask = octx->src[3];
+     const struct htp_tensor * dst  = octx->dst;
+ 
++    const struct htp_fa_kernel_params * kparams = (const struct htp_fa_kernel_params *) octx->kernel_params;
++
++    if (kparams->kernel_type == HTP_FA_KERNEL_HMX_FAST) {
++        return htp_ops_context_set_n_threads(octx, kparams->n_threads) ? hmx_flash_attn_fast(octx) : HTP_STATUS_INVAL_PARAMS;
++    }
++
+     // Check support
+     if ((q->type != HTP_TYPE_F16 && q->type != HTP_TYPE_F32) ||
+         (k->type != HTP_TYPE_F16 && k->type != HTP_TYPE_Q8_0) ||
+@@ -2560,8 +2568,6 @@ int op_flash_attn_ext(struct htp_ops_context * octx) {
+         return HTP_STATUS_NO_SUPPORT;
+     }
+ 
+-    const struct htp_fa_kernel_params * kparams = (const struct htp_fa_kernel_params *) octx->kernel_params;
+-
+     if (kparams->kernel_type == HTP_FA_KERNEL_UNSUPPORTED) {
+         return HTP_STATUS_NO_SUPPORT;
+     }
+diff --git a/src/ggml-hexagon/htp/flash-attn-ops.h b/src/ggml-hexagon/htp/flash-attn-ops.h
+index ce1f8a8..20eb0d9 100644
+--- a/src/ggml-hexagon/htp/flash-attn-ops.h
++++ b/src/ggml-hexagon/htp/flash-attn-ops.h
+@@ -30,7 +30,8 @@ extern "C" {
+ enum htp_fa_kernel_type {
+     HTP_FA_KERNEL_UNSUPPORTED = 0,
+     HTP_FA_KERNEL_HVX,
+-    HTP_FA_KERNEL_HMX
++    HTP_FA_KERNEL_HMX,
++    HTP_FA_KERNEL_HMX_FAST
+ };
+ 
+ struct htp_fa_kernel_params {
+@@ -342,6 +343,104 @@ static inline int hmx_fa_find_chunk_size(struct htp_fa_kernel_params * p, size_t
+     return best_mn ? 0 : -1;
+ }
+ 
++// ---- HMX fast kernel (hmx-flash-attn-fast.h) ----
++
++// Its stream reuses the Q load buffer for the output two steps later
++#define HMX_FA_FAST_MIN_KV_BLOCKS 4
++
++#define HMX_FA_FAST_COST_KV_ROW 32  // 22 of prep, the rest for loading them again
++#define HMX_FA_FAST_COST_STEP   2000
++#define HMX_FA_FAST_COST_Q_ROW  14
++
++// 2^f = 1 + f * (C1 + f * (C2 + f * C3)), Q14
++#define HMX_FA_EXP_C1 11401
++#define HMX_FA_EXP_C2 3700
++#define HMX_FA_EXP_C3 1280
++
++struct hmx_fa_fast_layout {
++    size_t off_q_tiles;
++    size_t off_o_tiles[2];
++    size_t off_d_tiles[2];
++    size_t off_d_inv_l;
++    size_t off_k_tiles[2];
++    size_t off_v_tiles[2];
++    size_t off_s_tiles[2];
++    size_t off_k_dma[2];
++    size_t off_v_dma[2];
++    size_t off_qo_dma;
++    size_t off_m_vec;
++    size_t off_l_vec;
++    size_t off_scales_id;
++    size_t off_scales_qk;
++    size_t d_tile_bytes;
++    size_t total_bytes;
++};
++
++// Br and Bc are multiples of 32, DK and DV of 64, so every region but the vectors is made of whole tiles.
++static inline void hmx_fa_fast_layout_build(struct hmx_fa_fast_layout * L, size_t DK, size_t DV, size_t Br, size_t Bc,
++                                            bool q_f32, bool k_f32, bool v_f32) {
++    const size_t q_row   = DK * (q_f32 ? 4 : 2);
++    const size_t o_row   = DV * 4;
++    const size_t vec     = Br / 32 * 128;
++    size_t       off     = 0;
++
++    L->d_tile_bytes = Br / 32 * HTP_FA_HMX_TILE_SIZE;
++
++    VTCM_LAYOUT_ALLOC(off, off_q_tiles, Br * DK * 2);
++    for (int i = 0; i < 2; ++i) {
++        VTCM_LAYOUT_ALLOC(off, off_o_tiles[i], Br * DV * 2);
++        VTCM_LAYOUT_ALLOC(off, off_d_tiles[i], L->d_tile_bytes);
++        VTCM_LAYOUT_ALLOC(off, off_k_tiles[i], Bc * DK * 2);
++        VTCM_LAYOUT_ALLOC(off, off_v_tiles[i], Bc * DV * 2);
++        VTCM_LAYOUT_ALLOC(off, off_s_tiles[i], Br * Bc * 2);
++    }
++    VTCM_LAYOUT_ALLOC(off, off_d_inv_l, L->d_tile_bytes);
++    for (int i = 0; i < 2; ++i) {
++        VTCM_LAYOUT_ALLOC(off, off_k_dma[i], Bc * DK * (k_f32 ? 4 : 2));
++        VTCM_LAYOUT_ALLOC(off, off_v_dma[i], Bc * DV * (v_f32 ? 4 : 2));
++    }
++    VTCM_LAYOUT_ALLOC(off, off_qo_dma, Br * (q_row > o_row ? q_row : o_row));
++    VTCM_LAYOUT_ALLOC(off, off_m_vec, vec);
++    VTCM_LAYOUT_ALLOC(off, off_l_vec, vec);
++    VTCM_LAYOUT_ALLOC(off, off_scales_id, 256);
++    VTCM_LAYOUT_ALLOC(off, off_scales_qk, 256);
++    L->total_bytes = off;
++}
++
++// Smallest estimated HVX work: every Q block prepares all of K and V again, every KV block costs a
++// fixed amount per Q row. Both in packets of one thread, from instruction counts.
++static inline int hmx_fa_fast_find_chunk_size(size_t * Br_out, size_t * Bc_out, size_t DK, size_t DV, size_t q_len, size_t kv_len,
++                                              size_t vtcm_budget, bool q_f32, bool k_f32, bool v_f32) {
++    const size_t max_kv_blocks = kv_len / 64;
++    size_t       best_cost     = SIZE_MAX;
++    if (max_kv_blocks < HMX_FA_FAST_MIN_KV_BLOCKS || q_len == 0) {
++        return -1;
++    }
++    for (size_t n_q = 1; n_q <= hmx_ceil_div(q_len, 32); ++n_q) {
++        const size_t Br = hex_align_up(hmx_ceil_div(q_len, n_q), 32);
++        for (size_t Bc = hex_align_down(kv_len / (HMX_FA_FAST_MIN_KV_BLOCKS - 1), 64); Bc >= 64; Bc -= 64) {
++            const size_t n_kv = hmx_ceil_div(kv_len, Bc);
++            struct hmx_fa_fast_layout L;
++            if (n_kv < HMX_FA_FAST_MIN_KV_BLOCKS) {
++                continue;
++            }
++            hmx_fa_fast_layout_build(&L, DK, DV, Br, Bc, q_f32, k_f32, v_f32);
++            if (L.total_bytes > vtcm_budget) {
++                continue;
++            }
++            const size_t cost = hmx_ceil_div(q_len, Br) * (kv_len * HMX_FA_FAST_COST_KV_ROW + n_kv * HMX_FA_FAST_COST_STEP) +
++                                q_len * n_kv * HMX_FA_FAST_COST_Q_ROW;
++            if (cost < best_cost) {
++                best_cost = cost;
++                *Br_out   = Br;
++                *Bc_out   = hex_align_up(hmx_ceil_div(kv_len, n_kv), 64);  // as many blocks, but even ones
++            }
++            break;  // more blocks only cost more
++        }
++    }
++    return best_cost == SIZE_MAX ? -1 : 0;
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/ggml-hexagon/htp/hmx-flash-attn-fast.h b/src/ggml-hexagon/htp/hmx-flash-attn-fast.h
+new file mode 100644
+index 0000000..45dda2d
+--- /dev/null
++++ b/src/ggml-hexagon/htp/hmx-flash-attn-fast.h
+@@ -0,0 +1,648 @@
++#ifndef HMX_FLASH_ATTN_FAST_H
++#define HMX_FLASH_ATTN_FAST_H
++
++// HMX flash attention for the plain case: no mask, no ALiBi, no softcap, no sinks, one KV head per
++// Q head, head dims that are a multiple of 64. Same algorithm as hmx_flash_attn_ext() (running
++// softmax over KV blocks), but
++//  - softmax works on the interleaved S tiles directly, two rows per vector, and writes P over S,
++//  - the KV blocks of all heads form one stream, so HMX, HVX and DMA overlap across heads too,
++//  - the output leaves through DMA,
++//  - q, k and v may be f32 and strided (permuted views), the conversion is part of the tile prep.
++// Included by flash-attn-ops.c.
++
++// 2^x of each lane for x <= 0: 11 fraction bits, results below 2^-15 become 0.
++// 2^f = 1 + f * g(f) with g in Q14; the last product lands on the ten mantissa bits.
++static inline __attribute__((always_inline)) HVX_Vector fa_fast_exp2_neg_f16(HVX_Vector x) {
++    x = Q6_Vhf_vmax_VhfVhf(x, Q6_Vh_vsplat_R(0xcc00));                // >= -16.0
++    x = Q6_Vh_vadd_VhVh(x, Q6_Vh_vsplat_R(11 << 10));                 // * 2048 (0 stays below 1)
++    HVX_Vector e = Q6_Vh_vadd_VhVh(Q6_Vh_equals_Vhf(x), Q6_Vh_vsplat_R(15 << 11));
++    HVX_Vector f = Q6_V_vand_VV(e, Q6_Vh_vsplat_R(0x7ff));
++    HVX_Vector h = Q6_Vh_vasl_VhR(f, 4);
++    HVX_Vector g = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhVh_s1_rnd_sat(h, Q6_Vh_vsplat_R(HMX_FA_EXP_C3)), Q6_Vh_vsplat_R(HMX_FA_EXP_C2));
++    g            = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhVh_s1_rnd_sat(h, g), Q6_Vh_vsplat_R(HMX_FA_EXP_C1));
++    HVX_Vector y = Q6_Vh_vadd_VhVh(Q6_Vh_vnavg_VhVh(e, f), Q6_Vh_vmpy_VhVh_s1_rnd_sat(f, g));
++    return Q6_Vh_vmax_VhVh(y, Q6_V_vzero());
++}
++
++enum { FA_FAST_VT = HMX_FP16_TILE_SIZE / sizeof(HVX_Vector) };  // vectors per tile
++
++// Row sums between loop iterations. From v79 on qf32 does not survive a permute, a store or a
++// conditional move, so there they are f32; before that qf32 saves the conversions.
++#if __HVX_ARCH__ >= 79
++#define FA_FAST_SUM_ADD(sum, qf32) Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(qf32, sum))
++#define FA_FAST_SUM_F32(sum)       (sum)
++#else
++#define FA_FAST_SUM_ADD(sum, qf32) Q6_Vqf32_vadd_Vqf32Vqf32(sum, qf32)
++#define FA_FAST_SUM_F32(sum)       Q6_Vsf_equals_Vqf32(sum)
++#endif
++
++// p = 2^(p - m) for one vector of n adjacent tiles, n even. The two sums are per f16 lane parity: one
++// for each of the two rows.
++static inline __attribute__((always_inline)) void fa_fast_softmax_tiles(HVX_Vector * p, HVX_Vector m, HVX_Vector * sum0, HVX_Vector * sum1, const uint32_t n) {
++    HVX_Vector x[8];
++    #pragma unroll
++    for (uint32_t i = 0; i < n; ++i) {
++        x[i] = fa_fast_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(p[i * FA_FAST_VT], m)));
++        p[i * FA_FAST_VT] = x[i];
++    }
++#if __HVX_ARCH__ >= 79
++    HVX_Vector a0 = Q6_V_vzero();
++    HVX_Vector a1 = Q6_V_vzero();
++#else
++    HVX_Vector a0 = *sum0;
++    HVX_Vector a1 = *sum1;
++#endif
++    #pragma unroll
++    for (uint32_t i = 0; i < n; i += 2) {
++        HVX_VectorPair w = Q6_Wqf32_vmpy_Vqf16Vhf(Q6_Vqf16_vadd_VhfVhf(x[i], x[i + 1]), Q6_Vh_vsplat_R(0x3c00));
++        a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_V_lo_W(w));
++        a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, Q6_V_hi_W(w));
++    }
++#if __HVX_ARCH__ >= 79
++    a0 = FA_FAST_SUM_ADD(*sum0, a0);
++    a1 = FA_FAST_SUM_ADD(*sum1, a1);
++#endif
++    *sum0 = a0;
++    *sum1 = a1;
++}
++
++struct hmx_fa_fast_context {
++    struct htp_context *      ctx;
++    const struct htp_tensor * q;
++    const struct htp_tensor * k;
++    const struct htp_tensor * v;
++    const struct htp_tensor * dst;
++    uint32_t                  n_threads;
++    uint32_t                  DK, DV;
++    uint32_t                  Bc;
++    struct fastdiv_values     div_1;
++
++    __fp16 *     q_tiles;
++    __fp16 *     o_tiles[2];
++    __fp16 *     d_tiles[2];
++    __fp16 *     d_inv_l;
++    __fp16 *     k_tiles[2];
++    __fp16 *     v_tiles[2];
++    __fp16 *     s_tiles[2];   // S, then P
++    uint8_t *    k_dma[2];
++    uint8_t *    v_dma[2];
++    uint8_t *    qo_dma;       // flat Q on its way in, flat O on its way out
++    HVX_Vector * m_vec;        // running row max, f16, one vector per 32 rows
++    HVX_Vector * l_vec;        // running row sum, f32, one vector per 32 rows
++    uint8_t *    scales_id;
++    uint8_t *    scales_qk;
++};
++
++// One KV block of one (Q block, head) unit.
++struct hmx_fa_fast_step {
++    uint32_t q_start, n_rows_q, n_row_tiles;
++    uint32_t head;
++    uint32_t kv_start, kv_rows, n_col_tiles;
++    bool     first, last;
++};
++
++typedef struct {
++    const struct hmx_fa_fast_context * c;
++    const struct hmx_fa_fast_step *    st;
++    const __fp16 *                     o_src;
++    uint32_t                           idx;  // which of the two buffers
++} hmx_fa_fast_args_t;
++
++// ---- HVX phases ----
++
++static void fa_fast_q_thread(unsigned int n, unsigned int i, void * data) {
++    const hmx_fa_fast_args_t *         a = (const hmx_fa_fast_args_t *) data;
++    const struct hmx_fa_fast_context * c = a->c;
++    const size_t rows = (size_t) a->st->n_row_tiles * 32;
++    const size_t step = hex_align_up(hmx_ceil_div(rows, n), 2);
++    const size_t start = i * step, end = hex_smin(start + step, rows);
++    if (start >= end) {
++        return;
++    }
++    struct htp_thread_trace * tr = &c->ctx->trace[i];
++    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_Q_PREP, (uint16_t) (a->st->q_start + start));
++    const size_t rows_end = hex_smin(end, a->st->n_rows_q);
++    if (c->q->type == HTP_TYPE_F32) {
++        hmx_fa_q_prep_fp32(c->q_tiles, c->qo_dma, start, end, rows_end, c->DK, 1, a->st->n_rows_q, &c->div_1, c->DK / 32, false);
++    } else {
++        hmx_fa_q_prep_fp16(c->q_tiles, c->qo_dma, start, end, rows_end, c->DK, 1, a->st->n_rows_q, &c->div_1, c->DK / 64, false);
++    }
++    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_Q_PREP, (uint16_t) (a->st->q_start + start));
++}
++
++// Like hmx_interleave_rows_to_tiles(), from f32 rows.
++static inline void fa_fast_k_f32_to_tiles(__fp16 * dst, const float * src, uint32_t n_rows, uint32_t d, uint32_t start, uint32_t end) {
++    const HVX_Vector v_base = hvx_vmem(hmx_transpose_scatter_offsets);
++    const size_t     region = 2 * HMX_FP16_TILE_SIZE - 1;
++    for (uint32_t r = start; r < end; ++r) {
++        const HVX_Vector   v_off = Q6_Vw_vadd_VwVw(v_base, Q6_V_vsplat_R((r % 32) * 4));
++        const HVX_Vector * p     = (const HVX_Vector *) (src + (size_t) r * d);
++        __fp16 *           tile  = dst + (size_t) (r / 32) * d * 32;
++        for (uint32_t i = 0; i < d; i += 64) {
++            HVX_Vector v0 = *p++;
++            HVX_Vector v1 = *p++;
++            Q6_vscatter_RMVwV((size_t) tile, region, v_off, hvx_vec_f32_to_f16(v0, v1));
++            tile += 2 * HMX_FP16_TILE_N_ELMS;
++        }
++    }
++    (void) n_rows;
++}
++
++static void fa_fast_k_thread(unsigned int n, unsigned int i, void * data) {
++    const hmx_fa_fast_args_t *         a = (const hmx_fa_fast_args_t *) data;
++    const struct hmx_fa_fast_context * c = a->c;
++    const uint32_t rows = a->st->kv_rows;
++    const uint32_t step = hex_align_up(hmx_ceil_div(rows, n), 2);
++    const uint32_t start = i * step, end = hex_smin(start + step, rows);
++    if (start >= end) {
++        return;
++    }
++    struct htp_thread_trace * tr = &c->ctx->trace[i];
++    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, (uint16_t) (a->st->kv_start + start));
++    if (c->k->type == HTP_TYPE_F32) {
++        fa_fast_k_f32_to_tiles(c->k_tiles[a->idx], (const float *) c->k_dma[a->idx], rows, c->DK, start, end);
++    } else {
++        hmx_interleave_rows_to_tiles(c->k_tiles[a->idx], (const __fp16 *) c->k_dma[a->idx], rows, c->DK, c->DK, start, end);
++    }
++    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_K_PREP, (uint16_t) (a->st->kv_start + start));
++}
++
++static void fa_fast_v_thread(unsigned int n, unsigned int i, void * data) {
++    const hmx_fa_fast_args_t *         a = (const hmx_fa_fast_args_t *) data;
++    const struct hmx_fa_fast_context * c = a->c;
++    const uint32_t rows   = a->st->kv_rows;
++    const uint32_t padded = a->st->n_col_tiles * 32;
++    const uint32_t step   = hex_align_up(hmx_ceil_div(padded, n), 2);
++    const uint32_t start  = i * step, end = hex_smin(start + step, padded);
++    if (start >= end) {
++        return;
++    }
++    struct htp_thread_trace * tr = &c->ctx->trace[i];
++    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, (uint16_t) (a->st->kv_start + start));
++    const uint32_t DV     = c->DV;
++    const size_t   stride = (size_t) c->Bc * 32;  // elements between tiles of adjacent columns
++    if (end > rows) {
++        // Their P is 0, but 0 * inf is not
++        const size_t   row = DV * (c->v->type == HTP_TYPE_F32 ? sizeof(float) : sizeof(__fp16));
++        const uint32_t z   = hex_smax(start, rows);
++        hvx_splat_u8_a(c->v_dma[a->idx] + z * row, 0, (end - z) * row);
++    }
++    __fp16 *       tiles  = c->v_tiles[a->idx];
++    for (uint32_t r = start; r < end; r += 2) {
++        __fp16 * out = tiles + (size_t) (r / 32) * HMX_FP16_TILE_N_ELMS + (r % 32) * 32;
++        if (c->v->type == HTP_TYPE_F32) {
++            const HVX_Vector * p0 = (const HVX_Vector *) ((const float *) c->v_dma[a->idx] + (size_t) r * DV);
++            const HVX_Vector * p1 = p0 + DV / 32;
++            for (uint32_t d = 0; d < DV / 32; d += 2) {
++                HVX_Vector v0 = hvx_vec_f32_to_f16_shuff(p0[d], p1[d]);
++                HVX_Vector v1 = hvx_vec_f32_to_f16_shuff(p0[d + 1], p1[d + 1]);
++                hvx_vmem(out)          = v0;
++                hvx_vmem(out + stride) = v1;
++                out += 2 * stride;
++            }
++        } else {
++            const HVX_Vector * p0 = (const HVX_Vector *) ((const __fp16 *) c->v_dma[a->idx] + (size_t) r * DV);
++            const HVX_Vector * p1 = p0 + DV / 64;
++            for (uint32_t d = 0; d < DV / 64; ++d) {
++                HVX_VectorPair vp = Q6_W_vshuff_VVR(p1[d], p0[d], -2);
++                hvx_vmem(out)          = Q6_V_lo_W(vp);
++                hvx_vmem(out + stride) = Q6_V_hi_W(vp);
++                out += 2 * stride;
++            }
++        }
++    }
++    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_V_PREP, (uint16_t) (a->st->kv_start + start));
++}
++
++// x[p] holds the values of rows 2p and 2p+1 in alternating f16 lanes. Returns the 32 row maxima.
++static inline HVX_Vector fa_fast_reduce_max(HVX_Vector * x) {
++    for (uint32_t n = 16; n > 1; n /= 2) {
++        for (uint32_t i = 0; i < n / 2; ++i) {
++            HVX_VectorPair w = Q6_W_vdeal_VVR(x[2 * i + 1], x[2 * i], -4);
++            x[i] = Q6_Vhf_vmax_VhfVhf(Q6_V_lo_W(w), Q6_V_hi_W(w));
++        }
++    }
++    HVX_VectorPair w = Q6_W_vdeal_VVR(x[0], x[0], -4);
++    return Q6_Vhf_vmax_VhfVhf(Q6_V_lo_W(w), Q6_V_hi_W(w));
++}
++
++// Sums the 32 f32 lanes of each of the 32 vectors; sum i lands in lane i.
++static inline HVX_Vector fa_fast_reduce_sum(HVX_Vector * x) {
++    for (uint32_t n = 32; n > 1; n /= 2) {
++        for (uint32_t i = 0; i < n / 2; ++i) {
++            HVX_VectorPair w = Q6_W_vdeal_VVR(x[2 * i + 1], x[2 * i], -4);
++            x[i] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(w), Q6_V_hi_W(w)));
++        }
++    }
++    return x[0];
++}
++
++static inline void fa_fast_scatter_diag(__fp16 * tile, HVX_Vector v) {
++    Q6_vscatter_QRMVhV(Q6_Q_vsetq_R(32 * sizeof(__fp16)), (size_t) tile, HMX_FP16_TILE_SIZE - 1,
++                       *(const HVX_Vector *) d_tile_scatter_offsets, v);
++}
++
++static void fa_fast_softmax_thread(unsigned int n, unsigned int i, void * data) {
++    const hmx_fa_fast_args_t *         a  = (const hmx_fa_fast_args_t *) data;
++    const struct hmx_fa_fast_context * c  = a->c;
++    const struct hmx_fa_fast_step *    st = a->st;
++    const uint32_t per_t = hmx_ceil_div(st->n_row_tiles, n);
++    const uint32_t first = i * per_t, last = hex_smin(first + per_t, st->n_row_tiles);
++    if (first >= last) {
++        return;
++    }
++    struct htp_thread_trace * tr = &c->ctx->trace[i];
++    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_FA_SFM, (uint16_t) (st->q_start + first * 32));
++
++    const uint32_t       n_tiles = st->n_col_tiles;
++    const uint32_t       n_full  = st->kv_rows / 32;       // tiles without padding columns
++    const uint32_t       n_tail  = st->kv_rows % 32;
++    const HVX_VectorPred q_tail  = Q6_Q_vsetq2_R(n_tail ? n_tail * 4 : 128);
++    const HVX_Vector     v_min   = Q6_Vh_vsplat_R(0xfbff);
++    const HVX_Vector     v_one   = Q6_Vh_vsplat_R(0x3c00);
++
++    for (uint32_t t = first; t < last; ++t) {
++        HVX_Vector * s = (HVX_Vector *) (c->s_tiles[a->idx] + (size_t) t * c->Bc * 32);
++
++        // Row maxima of the block, then the running maxima
++        HVX_Vector mx[16];
++        for (uint32_t p = 0; p < 16; ++p) {
++            const HVX_Vector * ps = s + p;
++            HVX_Vector         m0 = v_min;
++            HVX_Vector         m1 = v_min;
++            uint32_t           j  = 0;
++            for (; j + 2 <= n_full; j += 2) {
++                m0 = Q6_Vhf_vmax_VhfVhf(m0, ps[0]);
++                m1 = Q6_Vhf_vmax_VhfVhf(m1, ps[FA_FAST_VT]);
++                ps += 2 * FA_FAST_VT;
++            }
++            if (j < n_full) {
++                m0 = Q6_Vhf_vmax_VhfVhf(m0, *ps);
++                ps += FA_FAST_VT;
++            }
++            if (n_tail) {
++                m1 = Q6_Vhf_vmax_VhfVhf(m1, Q6_V_vmux_QVV(q_tail, *ps, v_min));
++            }
++            mx[p] = Q6_Vhf_vmax_VhfVhf(m0, m1);
++        }
++        const HVX_Vector v_max  = fa_fast_reduce_max(mx);
++        const HVX_Vector m_prev = c->m_vec[t];
++        const HVX_Vector m_curr = st->first ? v_max : Q6_Vhf_vmax_VhfVhf(m_prev, v_max);
++
++        // P = 2^(S - m) in place, with row sums
++        HVX_Vector sums[32];
++        HVX_Vector m_rot = m_curr;
++        for (uint32_t p = 0; p < 16; ++p) {
++            const HVX_Vector vm = hvx_vec_repl_f32(m_rot);
++            m_rot = Q6_V_vror_VR(m_rot, 4);
++            HVX_Vector * ps = s + p;
++            HVX_Vector   a0 = Q6_V_vzero();
++            HVX_Vector   a1 = Q6_V_vzero();
++            uint32_t     j  = 0;
++            for (; j + 6 <= n_full; j += 6) {
++                fa_fast_softmax_tiles(ps, vm, &a0, &a1, 6);
++                ps += 6 * FA_FAST_VT;
++            }
++            if (j + 4 <= n_full) {
++                fa_fast_softmax_tiles(ps, vm, &a0, &a1, 4);
++                ps += 4 * FA_FAST_VT;
++                j += 4;
++            }
++            if (j + 2 <= n_full) {
++                fa_fast_softmax_tiles(ps, vm, &a0, &a1, 2);
++                ps += 2 * FA_FAST_VT;
++                j += 2;
++            }
++            for (; j < n_tiles; ++j) {
++                HVX_Vector p0 = fa_fast_exp2_neg_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(*ps, vm)));
++                if (j == n_full) {
++                    p0 = Q6_V_vand_QV(q_tail, p0);
++                }
++                *ps = p0;
++                ps += FA_FAST_VT;
++                HVX_VectorPair w = Q6_Wqf32_vmpy_VhfVhf(p0, v_one);
++                a0 = FA_FAST_SUM_ADD(a0, Q6_V_lo_W(w));
++                a1 = FA_FAST_SUM_ADD(a1, Q6_V_hi_W(w));
++            }
++            sums[2 * p]     = FA_FAST_SUM_F32(a0);
++            sums[2 * p + 1] = FA_FAST_SUM_F32(a1);
++        }
++        HVX_Vector l_curr = fa_fast_reduce_sum(sums);
++
++        // Rescale what the previous blocks contributed: D = diag(2^(m_prev - m_curr))
++        if (!st->first) {
++            const HVX_Vector diff = hvx_vec_exp2_f16(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_VhfVhf(m_prev, m_curr)));
++            fa_fast_scatter_diag(c->d_tiles[a->idx] + (size_t) t * HMX_FP16_TILE_N_ELMS, diff);
++            l_curr = HVX_OP_ADD_F32(HVX_OP_MUL_F32(c->l_vec[t], Q6_V_lo_W(hvx_vec_f16_to_f32(diff))), l_curr);
++        }
++        if (st->last) {
++            const HVX_Vector inv = hvx_vec_inverse_f32(l_curr);
++            fa_fast_scatter_diag(c->d_inv_l + (size_t) t * HMX_FP16_TILE_N_ELMS, hvx_vec_f32_to_f16(inv, Q6_V_vzero()));
++        }
++        c->m_vec[t] = m_curr;
++        c->l_vec[t] = l_curr;
++    }
++    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_FA_SFM, (uint16_t) (st->q_start + first * 32));
++}
++
++static void fa_fast_o_thread(unsigned int n, unsigned int i, void * data) {
++    const hmx_fa_fast_args_t *         a  = (const hmx_fa_fast_args_t *) data;
++    const struct hmx_fa_fast_context * c  = a->c;
++    const uint32_t rows = a->st->n_rows_q;
++    const uint32_t step = hex_align_up(hmx_ceil_div(rows, n), 2);
++    const uint32_t start = i * step, end = hex_smin(start + step, rows);
++    if (start >= end) {
++        return;
++    }
++    struct htp_thread_trace * tr = &c->ctx->trace[i];
++    htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) (a->st->q_start + start));
++    const uint32_t nd = c->DV / 32;
++    for (uint32_t r = start; r < end; r += 2) {
++        const __fp16 * in = a->o_src + (size_t) (r / 32) * 32 * c->DV + (r % 32) * 32;
++        HVX_Vector *   o0 = (HVX_Vector *) ((float *) c->qo_dma + (size_t) r * c->DV);  // room for an even row count
++        for (uint32_t d = 0; d < nd; ++d) {
++            HVX_VectorPair vp = hvx_vec_f16_to_f32_shuff(hvx_vmem(in));
++            o0[d]      = Q6_V_lo_W(vp);
++            o0[d + nd] = Q6_V_hi_W(vp);
++            in += HMX_FP16_TILE_N_ELMS;
++        }
++    }
++    htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_O_PROC, (uint16_t) (a->st->q_start + start));
++}
++
++// ---- HMX jobs ----
++
++typedef struct {
++    __fp16 *       o_curr;
++    const __fp16 * o_prev;  // NULL for the first KV block
++    const __fp16 * d_tiles;
++    const __fp16 * p_tiles;
++    const __fp16 * v_tiles;
++    uint8_t *      scales;
++    uint32_t       n_row_tiles, n_col_tiles, n_tiles_per_bc, n_dv_tiles;
++} hmx_fa_fast_ou_job_t;
++
++static void hmx_fa_fast_o_update_worker(void * data) {
++    const hmx_fa_fast_ou_job_t * j = (const hmx_fa_fast_ou_job_t *) data;
++    asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int) j->scales));
++    const size_t o_stride = (size_t) j->n_row_tiles * HMX_FP16_TILE_N_ELMS;
++    const size_t p_stride = (size_t) j->n_tiles_per_bc * HMX_FP16_TILE_N_ELMS;
++    for (size_t r = 0; r < j->n_row_tiles; ++r) {
++        for (size_t d = 0; d < j->n_dv_tiles; ++d) {
++            const size_t   o_off = d * o_stride + r * HMX_FP16_TILE_N_ELMS;
++            const __fp16 * p     = j->p_tiles + r * p_stride;
++            const __fp16 * v     = j->v_tiles + d * p_stride;
++            if (j->o_prev) {
++                hmx_fa_o_update_tile(j->d_tiles + r * HMX_FP16_TILE_N_ELMS, j->o_prev + o_off, p, v, j->o_curr + o_off, j->n_col_tiles);
++                continue;
++            }
++            for (size_t k = 0; k < j->n_col_tiles; ++k) {
++                asm volatile(HMX_LOAD_MPY_F16("%1", "%2", "%0") :: "r"(2047), "r"(p), "r"(v));
++                p += HMX_FP16_TILE_N_ELMS;
++                v += HMX_FP16_TILE_N_ELMS;
++            }
++            asm volatile(HMX_STORE_AFTER_F16("%0", "%1") :: "r"(j->o_curr + o_off), "r"(0) : "memory");
++        }
++    }
++}
++
++// ---- Driver ----
++
++static inline void fa_fast_run(const struct hmx_fa_fast_context * c, work_queue_func_t f, const struct hmx_fa_fast_step * st, uint32_t idx, const __fp16 * o_src) {
++    hmx_fa_fast_args_t a = { c, st, o_src, idx };
++    work_queue_run(c->ctx->work_queue, f, &a, c->n_threads);
++}
++
++static inline void fa_fast_dma_push(dma_queue * dma, void * dst, const void * src, size_t dst_stride, size_t src_stride, size_t row, size_t rows) {
++    dma_queue_push(dma, dma_make_ptr(dst, src), dst_stride, src_stride, row, rows);
++}
++
++static inline struct hmx_fa_fast_step fa_fast_get_step(uint32_t g, uint32_t q_min, uint32_t q_max, uint32_t Br, uint32_t Bc,
++                                                       uint32_t n_heads, uint32_t n_kv, uint32_t n_kv_blocks) {
++    struct hmx_fa_fast_step s;
++    const uint32_t unit = g / n_kv_blocks;
++    const uint32_t blk  = g % n_kv_blocks;
++    s.head        = unit % n_heads;
++    s.q_start     = q_min + (unit / n_heads) * Br;
++    s.n_rows_q    = hex_smin(Br, q_max - s.q_start);
++    s.n_row_tiles = hmx_ceil_div(s.n_rows_q, 32);
++    s.kv_start    = blk * Bc;
++    s.kv_rows     = hex_smin(Bc, n_kv - s.kv_start);
++    s.n_col_tiles = hmx_ceil_div(s.kv_rows, 32);
++    s.first       = blk == 0;
++    s.last        = blk + 1 == n_kv_blocks;
++    return s;
++}
++
++// Loads for step st: [Q of the unit,] K, V
++static inline void fa_fast_prefetch(const struct hmx_fa_fast_context * c, dma_queue * dma, const struct hmx_fa_fast_step * st, uint32_t idx) {
++    if (st->first) {
++        const size_t row = c->DK * (c->q->type == HTP_TYPE_F32 ? sizeof(float) : sizeof(__fp16));
++        const uint8_t * src = (const uint8_t *) (uintptr_t) c->q->data + (size_t) st->q_start * c->q->nb[1] + (size_t) st->head * c->q->nb[2];
++        fa_fast_dma_push(dma, c->qo_dma, src, row, c->q->nb[1], row, st->n_rows_q);
++    }
++    const size_t k_row = c->DK * (c->k->type == HTP_TYPE_F32 ? sizeof(float) : sizeof(__fp16));
++    const size_t v_row = c->DV * (c->v->type == HTP_TYPE_F32 ? sizeof(float) : sizeof(__fp16));
++    const uint8_t * k_src = (const uint8_t *) (uintptr_t) c->k->data + (size_t) st->kv_start * c->k->nb[1] + (size_t) st->head * c->k->nb[2];
++    const uint8_t * v_src = (const uint8_t *) (uintptr_t) c->v->data + (size_t) st->kv_start * c->v->nb[1] + (size_t) st->head * c->v->nb[2];
++    fa_fast_dma_push(dma, c->k_dma[idx], k_src, k_row, c->k->nb[1], k_row, st->kv_rows);
++    fa_fast_dma_push(dma, c->v_dma[idx], v_src, v_row, c->v->nb[1], v_row, st->kv_rows);
++}
++
++static int hmx_flash_attn_fast(struct htp_ops_context * octx) {
++    struct htp_context * const          ctx     = octx->ctx;
++    const struct htp_fa_kernel_params * kparams = (const struct htp_fa_kernel_params *) octx->kernel_params;
++    const struct htp_tensor *           q       = octx->src[0];
++    const struct htp_tensor *           k       = octx->src[1];
++    const struct htp_tensor *           v       = octx->src[2];
++    const struct htp_tensor *           dst     = octx->dst;
++
++    if (!ctx->hmx_enabled) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++
++    const uint32_t Br = kparams->Br;
++    const uint32_t Bc = kparams->Bc;
++    const uint32_t n_kv_blocks = kparams->n_kv_blocks;
++    const uint32_t n_heads = q->ne[2];
++
++    struct hmx_fa_fast_context c;
++    memset(&c, 0, sizeof(c));
++    c.ctx       = ctx;
++    c.q         = q;
++    c.k         = k;
++    c.v         = v;
++    c.dst       = dst;
++    c.n_threads = kparams->n_threads;
++    c.DK        = q->ne[0];
++    c.DV        = v->ne[0];
++    c.Bc        = Bc;
++    c.div_1     = init_fastdiv_values(1);
++
++    struct hmx_fa_fast_layout L;
++    hmx_fa_fast_layout_build(&L, c.DK, c.DV, Br, Bc, q->type == HTP_TYPE_F32, k->type == HTP_TYPE_F32, v->type == HTP_TYPE_F32);
++    if (L.total_bytes > ctx->vtcm_size) {
++        return HTP_STATUS_VTCM_TOO_SMALL;
++    }
++    uint8_t * const base = ctx->vtcm_base;
++    c.q_tiles   = (__fp16 *) (base + L.off_q_tiles);
++    c.d_inv_l   = (__fp16 *) (base + L.off_d_inv_l);
++    c.qo_dma    = base + L.off_qo_dma;
++    c.m_vec     = (HVX_Vector *) (base + L.off_m_vec);
++    c.l_vec     = (HVX_Vector *) (base + L.off_l_vec);
++    c.scales_id = base + L.off_scales_id;
++    c.scales_qk = base + L.off_scales_qk;
++    for (uint32_t i = 0; i < 2; ++i) {
++        c.o_tiles[i] = (__fp16 *) (base + L.off_o_tiles[i]);
++        c.d_tiles[i] = (__fp16 *) (base + L.off_d_tiles[i]);
++        c.k_tiles[i] = (__fp16 *) (base + L.off_k_tiles[i]);
++        c.v_tiles[i] = (__fp16 *) (base + L.off_v_tiles[i]);
++        c.s_tiles[i] = (__fp16 *) (base + L.off_s_tiles[i]);
++        c.k_dma[i]   = base + L.off_k_dma[i];
++        c.v_dma[i]   = base + L.off_v_dma[i];
++    }
++
++    uint32_t q_min = 0;
++    uint32_t q_max = q->ne[1];
++    if (ctx->mdev.count > 1) {
++        const struct htp_tensor_mdev_range range = htp_tensor_mdev_partition(hmx_ceil_div(q_max, Br), htp_tensor_mdev_data_aligned(dst) ? 1 : 0, ctx->mdev.idx, ctx->mdev.count, &ctx->mdev.count_div);
++        if (range.count == 0) {
++            return HTP_STATUS_OK;
++        }
++        q_min = range.start * Br;
++        q_max = hex_smin((range.start + range.count) * Br, q_max);
++    }
++
++    if (octx->flags & HTP_OPFLAGS_SKIP_COMPUTE) {
++        return HTP_STATUS_OK;
++    }
++
++    hmx_init_column_scales(c.scales_id, Q6_V_vsplat_R(0x3c00));  // 1.0
++    hmx_init_column_scales(c.scales_qk, hvx_vec_splat_f16((__fp16) (kparams->scale * EXP_LOG2E_F)));
++    // The scatters only write the diagonals
++    hvx_splat_u8_a(c.d_tiles[0], 0, L.d_tile_bytes);
++    hvx_splat_u8_a(c.d_tiles[1], 0, L.d_tile_bytes);
++    hvx_splat_u8_a(c.d_inv_l, 0, L.d_tile_bytes);
++
++    dma_queue * const dma   = ctx->dma[0];
++    hmx_queue_t       hmx_q = ctx->hmx_queue;
++
++    const uint32_t n_steps = hmx_ceil_div(q_max - q_min, Br) * n_heads * n_kv_blocks;
++
++    // Jobs stay valid until they are popped: at most two of each kind are in flight.
++    hmx_fa_qk_job_t      qk_job[2];
++    hmx_fa_fast_ou_job_t ou_job[2];
++    hmx_fa_o_norm_job_t  on_job;
++
++#define FA_FAST_STEP(g) fa_fast_get_step((g), q_min, q_max, Br, Bc, n_heads, k->ne[1], n_kv_blocks)
++
++    // K tiles of step g, and Q tiles when a unit starts; then its QK dot. DMA order: [Q,] K, V.
++#define FA_FAST_START_QK(g, st)                                                             \
++    do {                                                                                    \
++        const uint32_t b_ = (g) & 1;                                                        \
++        if ((st).first) {                                                                   \
++            dma_queue_pop(dma);                                                             \
++            fa_fast_run(&c, fa_fast_q_thread, &(st), 0, NULL);                              \
++        }                                                                                   \
++        dma_queue_pop(dma);                                                                 \
++        fa_fast_run(&c, fa_fast_k_thread, &(st), b_, NULL);                                 \
++        qk_job[b_] = (hmx_fa_qk_job_t) {                                                    \
++            .q_tiles = c.q_tiles, .k_tiles = c.k_tiles[b_], .s_tiles = c.s_tiles[b_],       \
++            .n_row_tiles = (st).n_row_tiles, .n_col_tiles = (st).n_col_tiles,               \
++            .n_dot_tiles = c.DK / 32, .n_tiles_per_bc = Bc / 32, .hmx_scales = c.scales_qk, \
++        };                                                                                  \
++        hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_qk_dot_worker, &qk_job[b_]));      \
++    } while (0)
++
++    struct hmx_fa_fast_step prev, cur, next, next2;
++    memset(&prev, 0, sizeof(prev));
++    cur  = FA_FAST_STEP(0);
++    next = FA_FAST_STEP(1);  // n_kv_blocks >= HMX_FA_FAST_MIN_KV_BLOCKS
++    fa_fast_prefetch(&c, dma, &cur, 0);
++    fa_fast_prefetch(&c, dma, &next, 1);
++    FA_FAST_START_QK(0, cur);
++    dma_queue_pop(dma);
++    fa_fast_run(&c, fa_fast_v_thread, &cur, 0, NULL);
++    FA_FAST_START_QK(1, next);
++    hmx_queue_pop(hmx_q);  // QK(0)
++
++    uint32_t o_idx  = 0;      // o_tiles written by the latest O update of the unit
++    bool     o_sent = false;  // an O transfer is in the DMA queue
++
++    // Entering step g: S(g) is complete, QK(g + 1) is queued, V tiles of g are ready.
++    // While HVX does softmax(g), HMX runs the O update of g - 1 and QK(g + 1), and DMA loads g + 2.
++    for (uint32_t g = 0; g < n_steps; ++g) {
++        const uint32_t b = g & 1;
++        if (g + 2 < n_steps) {
++            next2 = FA_FAST_STEP(g + 2);
++            fa_fast_prefetch(&c, dma, &next2, b);
++        }
++
++        fa_fast_run(&c, fa_fast_softmax_thread, &cur, b, NULL);
++
++        o_idx ^= 1;
++        ou_job[b] = (hmx_fa_fast_ou_job_t) {
++            .o_curr = c.o_tiles[o_idx], .o_prev = cur.first ? NULL : c.o_tiles[o_idx ^ 1], .d_tiles = c.d_tiles[b],
++            .p_tiles = c.s_tiles[b], .v_tiles = c.v_tiles[b], .scales = c.scales_id,
++            .n_row_tiles = cur.n_row_tiles, .n_col_tiles = cur.n_col_tiles, .n_tiles_per_bc = Bc / 32, .n_dv_tiles = c.DV / 32,
++        };
++        hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_fast_o_update_worker, &ou_job[b]));
++        if (cur.last) {
++            // The next unit starts over in the buffer this reads from, once this is done
++            on_job = (hmx_fa_o_norm_job_t) {
++                .o_curr = c.o_tiles[o_idx ^ 1], .o_prev = c.o_tiles[o_idx], .d_tiles = c.d_inv_l, .hmx_scales = c.scales_id,
++                .n_row_tiles = cur.n_row_tiles, .n_row_tiles_g_br = cur.n_row_tiles, .DV = c.DV,
++            };
++            hmx_queue_push(hmx_q, hmx_queue_make_desc(hmx_fa_o_norm_worker, &on_job));
++            o_idx ^= 1;
++        }
++
++        if (g > 0) {
++            hmx_queue_pop(hmx_q);  // O update of g - 1
++            if (prev.last) {
++                hmx_queue_pop(hmx_q);  // and the normalization after it
++            }
++        }
++        if (g + 1 < n_steps) {
++            hmx_queue_pop(hmx_q);  // QK(g + 1)
++        }
++
++        bool o_send = false;
++        if (g > 0 && prev.last) {
++            // cur is the first step of its unit; its O update went to the other buffer
++            fa_fast_run(&c, fa_fast_o_thread, &prev, 0, c.o_tiles[o_idx ^ 1]);
++            o_send = true;
++            fa_fast_dma_push(dma, (uint8_t *) (uintptr_t) dst->data + (size_t) prev.head * dst->nb[1] + (size_t) prev.q_start * dst->nb[2],
++                             c.qo_dma, dst->nb[2], c.DV * sizeof(float), c.DV * sizeof(float), prev.n_rows_q);
++        }
++
++        if (g + 1 < n_steps) {
++            dma_queue_pop(dma);
++            fa_fast_run(&c, fa_fast_v_thread, &next, b ^ 1, NULL);
++        }
++        if (o_sent) {
++            dma_queue_pop(dma);
++        }
++        o_sent = o_send;
++        if (g + 2 < n_steps) {
++            FA_FAST_START_QK(g + 2, next2);
++        }
++        prev = cur;
++        cur  = next;
++        next = next2;
++    }
++
++    // The last unit
++    hmx_queue_pop(hmx_q);
++    hmx_queue_pop(hmx_q);
++    dma_queue_flush(dma);
++    fa_fast_run(&c, fa_fast_o_thread, &prev, 0, c.o_tiles[o_idx]);
++    fa_fast_dma_push(dma, (uint8_t *) (uintptr_t) dst->data + (size_t) prev.head * dst->nb[1] + (size_t) prev.q_start * dst->nb[2],
++                     c.qo_dma, dst->nb[2], c.DV * sizeof(float), c.DV * sizeof(float), prev.n_rows_q);
++    dma_queue_flush(dma);
++#undef FA_FAST_START_QK
++#undef FA_FAST_STEP
++    return HTP_STATUS_OK;
++}
++
++#endif  // HMX_FLASH_ATTN_FAST_H
+diff --git a/src/ggml.c b/src/ggml.c
+index c2673d5..bc39962 100644
+--- a/src/ggml.c
++++ b/src/ggml.c
+@@ -6138,6 +6138,13 @@ void ggml_flash_attn_ext_set_n_kv_max(
+     ggml_set_op_params_i32(a, 4, n_kv_max);
+ }
+ 
++void ggml_flash_attn_ext_set_fast(
++        struct ggml_tensor * a,
++        bool                 fast) {
++    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
++    ggml_set_op_params_i32(a, 5, fast ? 1 : 0);
++}
++
+ void ggml_flash_attn_ext_add_sinks(
+         struct ggml_tensor * a,
+         struct ggml_tensor * sinks) {
