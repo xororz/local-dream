@@ -126,8 +126,7 @@ data class Model(
     val isCustom: Boolean = false,
     val isSdxl: Boolean = false,
     val isAnima: Boolean = false,
-    // DiT packages run by libdit_engine.so: "zimage", "klein", "qwen21", "krea2turbo"
-    // or "animadit" (Anima on the DiT engine; the QNN Anima package is isAnima).
+    // The backend type for image and video packages run by libdit_engine.so.
     val ditKind: String = "",
     // Files that make up a package downloaded file-by-file rather than as one
     // zip, as "<path under baseUrl>|<name on disk>" pairs. Used by the DiT
@@ -137,6 +136,7 @@ data class Model(
     val packageFiles: List<String> = emptyList(),
 ) {
     val isDit: Boolean get() = ditKind.isNotEmpty()
+    val videoModel: VideoModel? get() = VideoModel.fromKind(ditKind)
 
     // Per-field priority: code defaults > config.json > global defaults.
     val defaults: GenerationDefaults
@@ -152,7 +152,7 @@ data class Model(
     // These DiT models use RoPE, so the run screen uses
     // independent width/height controls instead of a fixed canvas plus padding.
     val supportsFreeResolution: Boolean
-        get() = isDit
+        get() = isDit && videoModel == null
 
     // Backend --type value; each type implies the full model file layout.
     val backendType: String
@@ -448,7 +448,7 @@ data class Model(
             "qwen21" -> "QWEN_IMAGE_2_1"
             "krea2turbo" -> "KREA_2_TURBO"
             "animadit" -> "ANIMA_DIT"
-            else -> ""
+            else -> VideoModel.fromKind(ditKind)?.name.orEmpty()
         }
 
         // Upscalers store a single raw weight file; existence must match what
@@ -718,6 +718,7 @@ class ModelRepository private constructor(private val context: Context) {
                 // same bf16 file for both, so they get a single entry.
                 if (DitEngine.usesConvRotWeights()) add(createAnimaTurboModel(context, baseUrl, gptaq = true))
                 add(createAnimaTurboModel(context, baseUrl))
+                VideoModel.entries.forEach { add(it.model(context, baseUrl)) }
             }
             if (isSdxlCapableSoc(getDeviceSoc())) {
                 add(createIllustriousV16Model())
@@ -1276,6 +1277,7 @@ class ModelRepository private constructor(private val context: Context) {
             "z_image_turbo", "flux2_klein_4b", "flux2_klein_9b", "qwen_image_2_1",
             "flux3_image_klein", "qwen_image_2_1_turbo", "krea_2_turbo",
             "anima_turbo_v1_2", "anima_turbo_v1_2_gptaq",
+            "fastwan", "fasth3",
         )
 
         // Case-sensitive like app storage (ext4). Pass ignoreCase where the

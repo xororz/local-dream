@@ -543,4 +543,9 @@
     <string name="model_storage_name_clash">Download 文件夹不区分大小写，以下名称会覆盖其他模型或嵌入：%1$s。请先重命名或删除它们。</string>
     <string name="model_storage_conflict">%1$s 中已存在 %2$s。请删除其中一份后重试。</string>
     <string name="model_storage_moving_blocked">正在移动模型，请在移动完成后重试。</string>
+    <string name="fastwan_description">文生视频 · 1280×704 · 5 秒 · 24 帧/秒 · 3 步</string>
+    <string name="fasth3_description">文生有声视频 · 832×480 · 10 秒 · 24 帧/秒 · 4 步</string>
+    <string name="video_prompt">视频提示词</string>
+    <string name="generate_video">生成视频</string>
+    <string name="video_saved">视频已保存到相册</string>
 </resources>

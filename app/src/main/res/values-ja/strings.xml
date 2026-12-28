@@ -543,4 +543,9 @@
     <string name="model_storage_name_clash">Download フォルダは大文字と小文字を区別しないため、次の名前が他のモデルや埋め込みを上書きしてしまいます: %1$s。先に名前を変更するか削除してください。</string>
     <string name="model_storage_conflict">%1$s には既に %2$s があります。どちらかを削除してから、もう一度お試しください。</string>
     <string name="model_storage_moving_blocked">モデルを移動中です。移動が終わってからもう一度お試しください。</string>
+    <string name="fastwan_description">テキストから動画を生成 · 1280×704 · 5 秒 · 24 fps · 3 ステップ</string>
+    <string name="fasth3_description">テキストから音声付き動画を生成 · 832×480 · 10 秒 · 24 fps · 4 ステップ</string>
+    <string name="video_prompt">動画のプロンプト</string>
+    <string name="generate_video">動画を生成</string>
+    <string name="video_saved">動画をギャラリーに保存しました</string>
 </resources>

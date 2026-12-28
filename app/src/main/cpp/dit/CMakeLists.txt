@@ -89,7 +89,7 @@ target_include_directories(dit_engine PRIVATE
     "${SDCPP_DIR}/ggml/include"
 )
 
-target_link_libraries(dit_engine PRIVATE stable-diffusion log)
+target_link_libraries(dit_engine PRIVATE stable-diffusion log mediandk dl)
 
 # One exported symbol; everything else stays internal so the core cannot drift
 # into calling stable-diffusion.cpp directly. -fvisibility only covers this

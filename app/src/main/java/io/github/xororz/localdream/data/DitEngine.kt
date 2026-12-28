@@ -5,8 +5,7 @@ import android.os.Build
 import java.io.File
 
 /**
- * The DiT engine (libdit_engine.so) that runs Z-Image Turbo, FLUX.2/Klein,
- * Qwen Image 2.1, Krea 2 Turbo and Anima.
+ * The DiT engine (libdit_engine.so) runs image and video models on Hexagon.
  *
  * It ships inside the APK alongside the backend executable, so it lands in
  * nativeLibraryDir and the core dlopens it from there. Its FastRPC skels are

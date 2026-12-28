@@ -68,6 +68,8 @@ struct ServerOptions {
     kQwenImage21,
     kKrea2Turbo,
     kAnimaDit,
+    kFastWan,
+    kFastH3,
   };
 
   int port = 8081;
@@ -105,10 +107,13 @@ struct ServerOptions {
   bool isAnima() const { return type == ModelType::kAnima; }
   bool isMnn() const { return type == ModelType::kSd15Cpu || type == ModelType::kSdxlMnn; }
   // DiT formats served by libdit_engine.so: no fixed canvas, no QNN contexts.
+  bool isVideo() const {
+    return type == ModelType::kFastWan || type == ModelType::kFastH3;
+  }
   bool isDit() const {
     return type == ModelType::kZImage || type == ModelType::kFlux2Klein ||
            type == ModelType::kQwenImage21 || type == ModelType::kKrea2Turbo ||
-           type == ModelType::kAnimaDit;
+           type == ModelType::kAnimaDit || isVideo();
   }
 };
 
@@ -116,7 +121,7 @@ static void showHelp() {
   std::cout
       << "Usage:\n"
          "  stable_diffusion_core --type "
-         "<sd15cpu|sd15npu|sdxl|sdxlmnn|anima|zimage|klein|qwen21|krea2turbo|animadit> "
+         "<sd15cpu|sd15npu|sdxl|sdxlmnn|anima|zimage|klein|qwen21|krea2turbo|animadit|fastwan|fasth3> "
          "--model_dir <dir> [--lib_dir <dir>] [options]\n"
          "  stable_diffusion_core --upscaler_mode [--lib_dir <dir>] "
          "[options]\n"
@@ -125,7 +130,7 @@ static void showHelp() {
          "Modes:\n"
          "  --type <type>          Model format: sd15cpu (MNN), sd15npu "
          "(QNN), sdxl (QNN), sdxlmnn (MNN), anima (QNN), "
-         "zimage/klein/qwen21/krea2turbo/animadit "
+         "zimage/klein/qwen21/krea2turbo/animadit/fastwan/fasth3 "
          "(DiT engine)\n"
          "  --upscaler_mode        Upscale-only server, no diffusion model\n"
          "  --convert <dir>        Convert model.safetensors in <dir> to MNN "
@@ -309,6 +314,10 @@ static ServerOptions processCommandLine(int argc, char **argv) {
     opts.type = ServerOptions::ModelType::kKrea2Turbo;
   else if (typeStr == "animadit")
     opts.type = ServerOptions::ModelType::kAnimaDit;
+  else if (typeStr == "fastwan")
+    opts.type = ServerOptions::ModelType::kFastWan;
+  else if (typeStr == "fasth3")
+    opts.type = ServerOptions::ModelType::kFastH3;
   else
     showHelpAndExit(typeStr.empty() ? "Missing --type"
                                     : "Invalid --type: " + typeStr);
@@ -374,7 +383,10 @@ static std::unique_ptr<Pipeline> createPipeline(const ServerOptions &opts,
             .string();
     if (!opts.dit_convrot && !std::filesystem::exists(dit_path))
       dit_path = (dir / "dit.gguf").string();
-    std::string llm_path = (dir / "llm.gguf").string();
+    const bool h3 = opts.type == ServerOptions::ModelType::kFastH3;
+    std::string llm_path = (dir / (h3 ? "llm.safetensors" : "llm.gguf")).string();
+    if (h3 && !std::filesystem::exists(dir / "audio_vae.safetensors"))
+      showHelpAndExit("Missing FastH3 audio VAE");
     std::string llm_vision_path =
         (opts.type == ServerOptions::ModelType::kQwenImage21 ||
          opts.type == ServerOptions::ModelType::kKrea2Turbo)
@@ -402,6 +414,12 @@ static std::unique_ptr<Pipeline> createPipeline(const ServerOptions &opts,
       case ServerOptions::ModelType::kKrea2Turbo:
         kind = DIT_MODEL_KREA_2_TURBO;
         break;
+      case ServerOptions::ModelType::kFastWan:
+        kind = DIT_MODEL_FASTWAN;
+        break;
+      case ServerOptions::ModelType::kFastH3:
+        kind = DIT_MODEL_FASTH3;
+        break;
       case ServerOptions::ModelType::kAnimaDit:
         kind = DIT_MODEL_ANIMA;
         break;
@@ -416,7 +434,7 @@ static std::unique_ptr<Pipeline> createPipeline(const ServerOptions &opts,
         // window cannot hold the DiT next to the TE or VAE (8 Gen 3 at
         // 1024x1024, any second generation), only one stage stays mapped.
         opts.dit_convrot && !opts.lowram ? "te=disk" : opts.dit_params_backend,
-        opts.dit_threads, opts.dit_vae_tile_size, !opts.no_img2img);
+        opts.dit_threads, opts.dit_vae_tile_size, !opts.no_img2img && !opts.isVideo());
   }
 
   // Anima: Qwen "CLIP" (clip.bin, QNN) + split DiT (unet_part1/2.bin) + 16-ch
@@ -562,6 +580,20 @@ static void registerGenerateEndpoint(httplib::Server &svr, Pipeline *pipeline) {
                       throw std::runtime_error(
                           "Client disconnected, generation aborted");
                   });
+              if (result.video) {
+                // Keep SSE lines bounded even for a long video. The ordinary
+                // complete event carries its cover image, dimensions and seed.
+                rewind(result.video.get());
+                std::string chunk(192 * 1024, '\0');
+                while (const size_t n = fread(chunk.data(), 1, chunk.size(), result.video.get())) {
+                  chunk.resize(n);
+                  const auto event = "event: video\ndata: {\"type\":\"video\",\"data\":\"" +
+                                     base64_encode(chunk) + "\"}\n\n";
+                  if (!sink.write(event.data(), event.size())) return false;
+                }
+                if (ferror(result.video.get())) throw std::runtime_error("Video read failed");
+                req->output_format = "jpeg";
+              }
               auto enc_start = std::chrono::high_resolution_clock::now();
               std::string enc_img =
                   encodeResultImage(result, req->output_format);
@@ -865,7 +897,8 @@ int main(int argc, char **argv) {
     text_encoder = std::make_unique<TextEncoder>(opts.isSdxl(), opts.isAnima(), max_chunks, fixed_chunks);
     try {
       const std::filesystem::path mdir(opts.model_dir);
-      text_encoder->loadTokenizer((mdir / "tokenizer.json").string());
+      // Video prompts are tokenized inside sd.cpp.
+      if (!opts.isVideo()) text_encoder->loadTokenizer((mdir / "tokenizer.json").string());
       // Anima's LLM adapter is fed by a second (T5) tokenizer.
       if (opts.isAnima())
         text_encoder->loadT5Tokenizer((mdir / "tokenizer_t5.json").string());
@@ -953,7 +986,7 @@ int main(int argc, char **argv) {
 
   if (pipeline) registerGenerateEndpoint(svr, pipeline.get());
   registerUpscaleEndpoint(svr);
-  if (text_encoder) registerTokenizeEndpoint(svr, text_encoder.get());
+  if (text_encoder && !opts.isVideo()) registerTokenizeEndpoint(svr, text_encoder.get());
 
   std::cout << "Server listening on " << opts.listen_address << ":" << opts.port
             << std::endl;

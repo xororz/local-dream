@@ -1,8 +1,8 @@
 diff --git a/src/ggml-hexagon/htp/groupnorm-ops.c b/src/ggml-hexagon/htp/groupnorm-ops.c
-index 3fdfa23..f9f0bc9 100644
+index b3f7addd..0239f0e8 100644
 --- a/src/ggml-hexagon/htp/groupnorm-ops.c
 +++ b/src/ggml-hexagon/htp/groupnorm-ops.c
-@@ -79,6 +79,72 @@ static void rms_norm_mul_silu_worker(unsigned int nth, unsigned int ith, void *
+@@ -88,6 +88,72 @@ static void rms_norm_mul_silu_worker(unsigned int nth, unsigned int ith, void *
      }
  }
  
@@ -75,85 +75,68 @@ index 3fdfa23..f9f0bc9 100644
  int op_rms_norm_mul_silu(struct htp_ops_context * octx) {
      const struct htp_tensor * src = octx->src[0];
      const struct htp_tensor * weight = octx->src[1];
-@@ -112,7 +178,7 @@ int op_rms_norm_mul_silu(struct htp_ops_context * octx) {
-         .channels = channels,
-         .epsilon = epsilon,
+@@ -132,30 +198,35 @@ int op_rms_norm_mul_silu(struct htp_ops_context * octx) {
+         .half_input = in_size == 2,
+         .half_output = half,
      };
 -    dma_queue * queue = octx->ctx->dma[0];
 +    struct rms_dma dma = { .q = octx->ctx->dma[0] };
-     const uint32_t tile_stride = channels * chunk;
-     float * tiles[3] = {
-         (float *) octx->ctx->vtcm_base,
-@@ -122,11 +188,15 @@ int op_rms_norm_mul_silu(struct htp_ops_context * octx) {
-     float * stats = (float *) ((uintptr_t) (tiles[2] + tile_stride + 31u) & ~(uintptr_t) 127u);
      const uint32_t n_chunks = (full_spatial + chunk - 1u) / chunk;
- 
-+    // Per tile: the ticket for its input load and for the store of its result.
-+    uint32_t in_ticket[3]  = { 0, 0, 0 };
++    uint32_t in_ticket[3] = { 0, 0, 0 };
 +    uint32_t out_ticket[3] = { 0, 0, 0 };
 +
      const uint32_t first_count = hex_smin(chunk, full_spatial);
--    if (!dma_queue_push(queue,
--                           dma_make_ptr(tiles[0], (const float *) src->data),
--                           chunk * sizeof(float), full_spatial * sizeof(float),
--                           first_count * sizeof(float), channels)) {
-+    in_ticket[0] = rms_dma_rows(&dma, tiles[0], (const float *) src->data,
-+                                chunk * sizeof(float), full_spatial * sizeof(float),
-+                                first_count * sizeof(float), channels);
+-    if (!dma_queue_push(queue, dma_make_ptr(tiles, (const void *) src->data), row_bytes,
+-                        full_spatial * in_size, first_count * in_size, channels)) {
++    in_ticket[0] = rms_dma_rows(&dma, tiles, (const void *) src->data, row_bytes,
++                                full_spatial * in_size, first_count * in_size, channels);
 +    if (in_ticket[0] == 0) {
          return HTP_STATUS_INTERNAL_ERR;
      }
  
-@@ -134,20 +204,22 @@ int op_rms_norm_mul_silu(struct htp_ops_context * octx) {
+     for (uint32_t index = 0; index < n_chunks; ++index) {
          const uint32_t offset = index * chunk;
          const uint32_t count = hex_smin(chunk, full_spatial - offset);
-         const uint32_t row_bytes = count * sizeof(float);
--        float * tile = tiles[index % 3u];
+-        uint8_t * tile = tiles + (index % 3u) * tile_bytes;
 -        if (index >= 2u) {
 -            (void) dma_queue_pop(queue);
 -        }
 -        (void) dma_queue_pop(queue);
 +        const uint32_t slot = index % 3u;
-+        float * tile = tiles[slot];
-+
++        uint8_t * tile = tiles + slot * tile_bytes;
 +        rms_dma_wait(&dma, in_ticket[slot]);
  
          if (index + 1u < n_chunks) {
              const uint32_t next_offset = offset + chunk;
              const uint32_t next_count = hex_smin(chunk, full_spatial - next_offset);
 -            if (!dma_queue_push(queue,
--                                   dma_make_ptr(tiles[(index + 1u) % 3u],
--                                                (const float *) src->data + next_offset),
--                                   chunk * sizeof(float), full_spatial * sizeof(float),
--                                   next_count * sizeof(float), channels)) {
+-                                dma_make_ptr(tiles + ((index + 1u) % 3u) * tile_bytes,
+-                                             (const uint8_t *) src->data + next_offset * in_size),
+-                                row_bytes, full_spatial * in_size, next_count * in_size, channels)) {
 +            const uint32_t next_slot = (index + 1u) % 3u;
-+            // That tile held the result of chunk index - 2; it must be stored before it is reused.
++            // Store the result of chunk index - 2 before reusing its tile.
 +            rms_dma_wait(&dma, out_ticket[next_slot]);
-+            in_ticket[next_slot] = rms_dma_rows(&dma, tiles[next_slot],
-+                                                (const float *) src->data + next_offset,
-+                                                chunk * sizeof(float), full_spatial * sizeof(float),
-+                                                next_count * sizeof(float), channels);
++            in_ticket[next_slot] = rms_dma_rows(&dma, tiles + next_slot * tile_bytes,
++                                                (const uint8_t *) src->data + next_offset * in_size,
++                                                row_bytes, full_spatial * in_size, next_count * in_size, channels);
 +            if (in_ticket[next_slot] == 0) {
                  return HTP_STATUS_INTERNAL_ERR;
              }
          }
-@@ -161,14 +233,15 @@ int op_rms_norm_mul_silu(struct htp_ops_context * octx) {
-                        &state, octx->n_threads);
+@@ -166,13 +237,13 @@ int op_rms_norm_mul_silu(struct htp_ops_context * octx) {
+         work_queue_run(octx->ctx->worker_pool, rms_norm_mul_silu_worker, &state, octx->n_threads);
          asm volatile("syncht" ::: "memory");
  
 -        if (!dma_queue_push(queue,
--                               dma_make_ptr((float *) dst->data + offset, tile),
--                               full_spatial * sizeof(float), chunk * sizeof(float),
--                               row_bytes, channels)) {
-+        out_ticket[slot] = rms_dma_rows(&dma, (float *) dst->data + offset, tile,
-+                                        full_spatial * sizeof(float), chunk * sizeof(float),
-+                                        row_bytes, channels);
+-                            dma_make_ptr((uint8_t *) dst->data + offset * out_size, tile),
+-                            full_spatial * out_size, row_bytes, count * out_size, channels)) {
++        out_ticket[slot] = rms_dma_rows(&dma, (uint8_t *) dst->data + offset * out_size, tile,
++                                        full_spatial * out_size, row_bytes, count * out_size, channels);
 +        if (out_ticket[slot] == 0) {
              return HTP_STATUS_INTERNAL_ERR;
          }
      }
 -    dma_queue_flush(queue);
-+    rms_dma_wait(&dma, dma.pushed);
 +    dma_queue_flush(dma.q);
      asm volatile("syncht" ::: "memory");
      return HTP_STATUS_OK;

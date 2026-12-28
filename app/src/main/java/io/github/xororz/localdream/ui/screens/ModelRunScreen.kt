@@ -255,6 +255,7 @@ fun ModelRunScreen(
     } else {
         remember(modelRepository.models) { modelRepository.models.find { it.id == modelId } }
     }
+    val videoModel = model?.videoModel
     val supportsReferenceEditing = model?.ditKind == "klein" ||
         model?.ditKind == "qwen21"
     LaunchedEffect(Unit) {
@@ -715,8 +716,10 @@ fun ModelRunScreen(
     promptField.onTextCommitted = { saveAllFields() }
     negativePromptField.onTextCommitted = { saveAllFields() }
 
-    PromptTokenCountEffect(promptField, backendReady = backendReady, backendHost = backendHost)
-    PromptTokenCountEffect(negativePromptField, backendReady = backendReady, backendHost = backendHost)
+    if (videoModel == null) {
+        PromptTokenCountEffect(promptField, backendReady = backendReady, backendHost = backendHost)
+        PromptTokenCountEffect(negativePromptField, backendReady = backendReady, backendHost = backendHost)
+    }
 
     val onBatchCountsChange = remember {
         { value: Float ->
@@ -1424,6 +1427,7 @@ fun ModelRunScreen(
             aspectRatio = if (useImg2img) prefs.aspectRatio else "1:1"
 
             currentWidth = when {
+                videoModel != null -> videoModel.width
                 model.usesFixedCanvas -> 1024
 
                 prefs.width == -1 -> defaultGenerationSize(
@@ -1435,6 +1439,7 @@ fun ModelRunScreen(
                 else -> if (model.isDit) snapDitSize(prefs.width.toFloat()) else prefs.width
             }
             currentHeight = when {
+                videoModel != null -> videoModel.height
                 model.usesFixedCanvas -> 1024
 
                 prefs.height == -1 -> defaultGenerationSize(
@@ -1551,6 +1556,12 @@ fun ModelRunScreen(
             }
 
             is GenerationState.Complete -> {
+                if (state.videoUri != null) {
+                    isRunning = false
+                    generationStartTime = null
+                    BackgroundGenerationService.markBitmapConsumed()
+                    return@LaunchedEffect
+                }
                 intermediateBitmap = null
                 withContext(Dispatchers.Main) {
                     Log.d("ModelRunScreen", "update bitmap")
@@ -1917,6 +1928,38 @@ fun ModelRunScreen(
             delay(500)
             awaitBackendReady()
         }
+    }
+
+    if (videoModel != null) {
+        VideoRunPanel(
+            modifier = modifier,
+            model = model,
+            video = videoModel,
+            ready = backendReady,
+            loading = isCheckingBackend,
+            error = errorMessage,
+            state = serviceState,
+            prompt = promptField,
+            seed = seed,
+            onSeedChange = onSeedChange,
+            onBack = { if (isRunning) showInterruptDialog = true else handleExit() },
+            onStop = { showInterruptDialog = true },
+            onGenerate = {
+                errorMessage = null
+                val intent = Intent(context, BackgroundGenerationService::class.java).apply {
+                    putExtra("video", true)
+                    putExtra("backend_host", backendHost)
+                    putExtra("prompt", promptField.text)
+                    putExtra("steps", videoModel.steps)
+                    putExtra("cfg", 1f)
+                    putExtra("width", videoModel.width)
+                    putExtra("height", videoModel.height)
+                    seed.toLongOrNull()?.let { putExtra("seed", it) }
+                }
+                context.startForegroundService(intent)
+            },
+        )
+        return
     }
 
     // === Page Composable Functions ===

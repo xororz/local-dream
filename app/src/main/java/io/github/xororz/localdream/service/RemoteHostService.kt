@@ -193,7 +193,14 @@ class RemoteHostService : Service() {
                         JSONObject().put("error", "model not found"),
                     )
                 backendType = model.backendType
-                if (model.isDit &&
+                val video = model.videoModel
+                if (video != null && (width != video.width || height != video.height)) {
+                    return RemoteHostServer.Response(
+                        400,
+                        JSONObject().put("error", "Expected ${video.width}x${video.height} for ${model.name}"),
+                    )
+                }
+                if (model.supportsFreeResolution &&
                     (!DitResolution.isSupported(width) || !DitResolution.isSupported(height))
                 ) {
                     return RemoteHostServer.Response(

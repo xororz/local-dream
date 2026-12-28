@@ -37,12 +37,12 @@ index f48c98c8..b8872b5a 100644
          }
      } else {
 diff --git a/src/ggml-hexagon/htp/cpy-ops.c b/src/ggml-hexagon/htp/cpy-ops.c
-index 6dc41236..7beb8008 100644
+index b86844f4..9d2b272d 100644
 --- a/src/ggml-hexagon/htp/cpy-ops.c
 +++ b/src/ggml-hexagon/htp/cpy-ops.c
 @@ -362,6 +362,13 @@ static inline void cpy_dma_sametype_sameshape(
          (ne02 == 1 || (nb02 == ne01 * nb01 && nb2 == ne01 * nb1)) &&
-         (ne03 == 1 || (nb03 == ne02 * nb02 && nb3 == ne02 * nb2));
+         (ne03 == 1 || (nb03 == (size_t) ne01 * ne02 * nb01 && nb3 == (size_t) ne01 * ne02 * nb1));
  
 +    // DMA bypasses the DSP data cache. Write back src so it observes the
 +    // latest HVX output, and clean+invalidate dst so neither a later cached
