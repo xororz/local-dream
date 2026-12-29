@@ -348,7 +348,7 @@ bool sample_video(dit_ctx *ctx, const dit_gen_params &params, sd_image_t **frame
   gen.seed = params.seed;
   gen.width = params.width;
   gen.height = params.height;
-  gen.video_frames = wan ? 121 : 243;
+  gen.video_frames = params.video_frames;
   gen.fps = 24;
   auto &sample = gen.sample_params;
   sample.guidance.txt_cfg = sample.guidance.img_cfg = 1.f;

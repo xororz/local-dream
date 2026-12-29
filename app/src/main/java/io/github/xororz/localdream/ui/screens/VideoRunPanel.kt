@@ -5,6 +5,7 @@ import android.widget.MediaController
 import android.widget.VideoView
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -15,6 +16,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -24,9 +26,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -37,12 +42,17 @@ import io.github.xororz.localdream.R
 import io.github.xororz.localdream.data.Model
 import io.github.xororz.localdream.data.VideoModel
 import io.github.xororz.localdream.service.BackgroundGenerationService.GenerationState
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun VideoRunPanel(
     model: Model,
     video: VideoModel,
+    width: Int,
+    height: Int,
+    seconds: Int,
+    onSettingsChange: (Int, Int, Int) -> Unit,
     ready: Boolean,
     loading: Boolean,
     error: String?,
@@ -80,7 +90,8 @@ internal fun VideoRunPanel(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Text(model.description, style = MaterialTheme.typography.bodyMedium)
-            (state as? GenerationState.Complete)?.videoUri?.let { uri ->
+            val result = state as? GenerationState.Complete
+            result?.videoUri?.let { uri ->
                 AndroidView(
                     factory = { ctx ->
                         VideoView(ctx).apply {
@@ -89,7 +100,7 @@ internal fun VideoRunPanel(
                             setOnPreparedListener { it.seekTo(1) }
                         }
                     },
-                    modifier = Modifier.fillMaxWidth().aspectRatio(video.width.toFloat() / video.height),
+                    modifier = Modifier.fillMaxWidth().aspectRatio(result.bitmap.width.toFloat() / result.bitmap.height),
                     onRelease = { it.stopPlayback() },
                 )
                 Text(stringResource(R.string.video_saved))
@@ -119,6 +130,37 @@ internal fun VideoRunPanel(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "${stringResource(R.string.resolution)}  $width × $height",
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    IconButton(onClick = { onSettingsChange(height, width, seconds) }, enabled = !running) {
+                        Icon(Icons.Default.SwapHoriz, stringResource(R.string.video_swap_size))
+                    }
+                    TextButton(
+                        enabled = !running,
+                        onClick = { onSettingsChange(video.defaultWidth, video.defaultHeight, video.defaultSeconds) },
+                    ) { Text(stringResource(R.string.reset)) }
+                }
+                VideoSlider(stringResource(R.string.width), width, VideoModel.sizes, !running) {
+                    onSettingsChange(it, height, seconds)
+                }
+                VideoSlider(stringResource(R.string.height), height, VideoModel.sizes, !running) {
+                    onSettingsChange(width, it, seconds)
+                }
+                VideoSlider(stringResource(R.string.video_seconds), seconds, VideoModel.durations, !running) {
+                    onSettingsChange(width, height, it)
+                }
+                val frames = video.framesForSeconds(seconds)
+                Text(
+                    stringResource(R.string.video_frames, frames, VideoModel.FPS, frames.toFloat() / VideoModel.FPS),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             if (loading) {
                 Text(stringResource(R.string.loading_model))
                 LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -138,4 +180,22 @@ internal fun VideoRunPanel(
             }
         }
     }
+}
+
+@Composable
+private fun VideoSlider(
+    label: String,
+    value: Int,
+    range: IntProgression,
+    enabled: Boolean,
+    onChange: (Int) -> Unit,
+) {
+    Text("$label  $value", style = MaterialTheme.typography.bodyMedium)
+    Slider(
+        value = value.toFloat(),
+        onValueChange = { onChange((it / range.step).roundToInt() * range.step) },
+        valueRange = range.first.toFloat()..range.last.toFloat(),
+        steps = (range.last - range.first) / range.step - 1,
+        enabled = enabled,
+    )
 }

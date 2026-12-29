@@ -221,9 +221,9 @@ class BackendService : Service() {
         val backendType = intent.getStringExtra("backendType") ?: return null
         val requestedWidth = intent.getIntExtra("width", 512)
         val requestedHeight = intent.getIntExtra("height", 512)
-        val video = VideoModel.fromKind(backendType)
-        val width = video?.width ?: if (isDitBackend(backendType)) DitResolution.snap(requestedWidth) else requestedWidth
-        val height = video?.height ?: if (isDitBackend(backendType)) DitResolution.snap(requestedHeight) else requestedHeight
+        val imageDit = isDitBackend(backendType) && VideoModel.fromKind(backendType) == null
+        val width = if (imageDit) DitResolution.snap(requestedWidth) else requestedWidth
+        val height = if (imageDit) DitResolution.snap(requestedHeight) else requestedHeight
         if (width != requestedWidth || height != requestedHeight) {
             Log.w(
                 TAG,

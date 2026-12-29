@@ -264,7 +264,7 @@ class BackgroundGenerationService : Service() {
                 ultrafix,
                 ultrafixTileSize,
                 backendHost,
-                intent.getBooleanExtra("video", false),
+                intent.getIntExtra("video_frames", 0),
             )
         }
 
@@ -292,8 +292,9 @@ class BackgroundGenerationService : Service() {
         ultrafix: Boolean,
         ultrafixTileSize: Int,
         backendHost: String,
-        expectVideo: Boolean,
+        videoFrames: Int,
     ) = withContext(Dispatchers.IO) {
+        val expectVideo = videoFrames > 0
         // Set once the complete event is fully handled; a socket teardown
         // racing the service shutdown after that point is not an error.
         var completed = false
@@ -315,6 +316,7 @@ class BackgroundGenerationService : Service() {
                 put("preview_format", "jpeg")
                 put("width", width)
                 put("height", height)
+                if (expectVideo) put("video_frames", videoFrames)
                 put("denoise_strength", denoiseStrength)
                 put("use_opencl", useOpenCL)
                 put("scheduler", scheduler)

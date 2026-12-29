@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define DIT_ENGINE_ABI_VERSION 6
+#define DIT_ENGINE_ABI_VERSION 7
 
 // Name of the single symbol the core resolves after dlopen.
 #define DIT_ENGINE_ENTRY_SYMBOL "dit_engine_get_api"
@@ -95,6 +95,7 @@ typedef struct {
   // Video models write an MP4 to this caller-owned descriptor and return
   // the first frame as the normal RGB result. Filter frames before encoding.
   int video_fd;
+  int video_frames;
   bool (*filter_frame)(uint8_t *rgb, int width, int height, void *user_data);
 } dit_gen_params;
 

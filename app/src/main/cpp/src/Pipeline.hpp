@@ -59,6 +59,7 @@ struct GenerationRequest {
   int show_diffusion_stride = 1;
   int width = 512;
   int height = 512;
+  int video_frames = 0;
   float denoise_strength = 0.6f;
   bool img2img = false;
   bool has_mask = false;

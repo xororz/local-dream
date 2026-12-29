@@ -5,8 +5,9 @@ import io.github.xororz.localdream.R
 
 enum class VideoModel(
     val kind: String,
-    val width: Int,
-    val height: Int,
+    val defaultWidth: Int,
+    val defaultHeight: Int,
+    val defaultSeconds: Int,
     val steps: Int,
     private val title: String,
     private val description: Int,
@@ -14,7 +15,7 @@ enum class VideoModel(
     private val files: List<String>,
 ) {
     FASTWAN(
-        "fastwan", 1280, 704, 3,
+        "fastwan", 1280, 704, 5, 3,
         "FastWan2.2 TI2V 5B", R.string.fastwan_description, "10GB",
         listOf(
             "NidAll/FastWan2.2-TI2V-5B-INT8-ConvRot/resolve/main/" +
@@ -24,7 +25,7 @@ enum class VideoModel(
         ),
     ),
     FASTH3(
-        "fasth3", 832, 480, 4,
+        "fasth3", 832, 480, 10, 4,
         "FastH3 VSA DataFree", R.string.fasth3_description, "53.5GB",
         listOf(
             "Kijai/MiniMax-H3-experimental/resolve/main/" +
@@ -37,13 +38,22 @@ enum class VideoModel(
     ),
     ;
 
+    // Use the nearest valid frame count at 24 fps, including the initial frames.
+    fun framesForSeconds(seconds: Int): Int {
+        val target = seconds * FPS
+        return when (this) {
+            FASTWAN -> target + 1
+            FASTH3 -> 5 + ((target - 5 + 8) / 17) * 17
+        }
+    }
+
     fun model(context: Context, baseUrl: String) = Model(
         id = kind,
         name = title,
         description = context.getString(description),
         baseUrl = baseUrl,
         packageFiles = files,
-        generationSize = width,
+        generationSize = defaultWidth,
         approximateSize = size,
         isDownloaded = Model.isDitPackageDownloaded(context, kind, kind, files),
         codeDefaults = ModelConfig(
@@ -58,6 +68,13 @@ enum class VideoModel(
     )
 
     companion object {
+        const val FPS = 24
+        const val SIZE_STEP = 32
+        val sizes = 256..DitResolution.MAX_SIZE step SIZE_STEP
+        val durations = 1..15
+
+        fun supportsSize(value: Int) = value in sizes
+
         fun fromKind(kind: String): VideoModel? = entries.find { it.kind == kind }
     }
 }

@@ -41,6 +41,7 @@ inline GenerationRequest parseGenerationRequest(const nlohmann::json &json,
                   std::chrono::system_clock::now().time_since_epoch().count()));
   req.width = json.value("width", 512);
   req.height = json.value("height", 512);
+  req.video_frames = json.value("video_frames", 0);
   if (json.contains("size")) {
     int size = json.value("size", 512);
     req.width = size;
