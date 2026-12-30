@@ -547,6 +547,7 @@
     <string name="fasth3_description">テキストから音声付き動画を生成 · 4 ステップ</string>
     <string name="video_swap_size">幅と高さを入れ替える</string>
     <string name="video_seconds">長さ（秒）</string>
+    <string name="video_vsa_limit">この設定は FastH3 の上限を超えています。解像度を下げるか、動画やプロンプトを短くしてください。</string>
     <string name="video_frames">%1$d フレーム · %2$d fps · %3$.2f 秒</string>
     <string name="video_prompt">動画のプロンプト</string>
     <string name="generate_video">動画を生成</string>

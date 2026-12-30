@@ -7,6 +7,7 @@
 #include "DitEngine.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -524,14 +525,26 @@ bool engine_generate(dit_ctx *ctx, const dit_gen_params *params, dit_progress_cb
     try {
       if (ctx->kind == DIT_MODEL_FASTH3 && !sound)
         throw std::runtime_error("FastH3 audio decode failed");
+      // sd.cpp is done, but the client can still interrupt filtering, encoding
+      // or muxing. Use the same auxiliary progress callback without sending
+      // an SSE event for every frame or codec poll.
+      using Clock = std::chrono::steady_clock;
+      auto next_check = Clock::now();
+      auto check_cancelled = [&] {
+        if (!progress || Clock::now() < next_check) return;
+        if (!progress(0, 0, 0.f, user_data))
+          throw std::runtime_error("cancelled");
+        next_check = Clock::now() + std::chrono::milliseconds(100);
+      };
       for (int i = 0; i < image_count; ++i) {
+        check_cancelled();
         auto &frame = images[i];
         if (!frame.data || frame.width != image.width || frame.height != image.height || frame.channel != 3)
           throw std::runtime_error("Invalid generated video frame");
         if (params->filter_frame && !params->filter_frame(frame.data, image.width, image.height, user_data))
           throw std::runtime_error("Frame filter failed");
       }
-      video::writeMp4(params->video_fd, images, image_count, 24, sound.get());
+      video::writeMp4(params->video_fd, images, image_count, 24, sound.get(), check_cancelled);
     } catch (const std::exception &e) {
       ctx->last_error = e.what();
       free_sd_images(images, image_count);

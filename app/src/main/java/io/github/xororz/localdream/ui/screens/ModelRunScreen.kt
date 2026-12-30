@@ -1434,6 +1434,7 @@ fun ModelRunScreen(
             }
             currentWidth = when {
                 videoModel != null -> prefs.width.takeIf(VideoModel::supportsSize) ?: videoModel.defaultWidth
+
                 model.usesFixedCanvas -> 1024
 
                 prefs.width == -1 -> defaultGenerationSize(
@@ -1446,6 +1447,7 @@ fun ModelRunScreen(
             }
             currentHeight = when {
                 videoModel != null -> prefs.height.takeIf(VideoModel::supportsSize) ?: videoModel.defaultHeight
+
                 model.usesFixedCanvas -> 1024
 
                 prefs.height == -1 -> defaultGenerationSize(

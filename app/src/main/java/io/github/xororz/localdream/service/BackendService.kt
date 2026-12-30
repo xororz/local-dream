@@ -9,9 +9,9 @@ import io.github.xororz.localdream.BuildConfig
 import io.github.xororz.localdream.R
 import io.github.xororz.localdream.data.DitEngine
 import io.github.xororz.localdream.data.DitResolution
-import io.github.xororz.localdream.data.VideoModel
 import io.github.xororz.localdream.data.Model
 import io.github.xororz.localdream.data.ModelStorage
+import io.github.xororz.localdream.data.VideoModel
 import io.github.xororz.localdream.utils.LocalNetworkPermission
 import java.io.File
 import java.io.IOException

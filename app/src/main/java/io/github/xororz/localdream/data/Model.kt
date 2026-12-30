@@ -201,6 +201,7 @@ data class Model(
     suspend fun deleteModel(context: Context, keepHistory: Boolean = true): Boolean = withContext(Dispatchers.IO) {
         try {
             val modelDir = File(getModelsDir(context), id)
+            if (!isCustom && VideoModel.conflictsWithImport(modelDir)) return@withContext false
             val generationPreferences = GenerationPreferences(context)
 
             if (!keepHistory) {
@@ -411,6 +412,13 @@ data class Model(
         }
 
         fun getModelsDir(context: Context): File = ModelStorage.modelsDir(context)
+
+        private val customMarkers = listOf(
+            "finished", "npucustom", "SDXL", "ANIMA",
+            "ZIMAGE", "KLEIN", "QWEN_IMAGE_2_1", "KREA_2_TURBO", "ANIMA_DIT",
+        )
+
+        internal fun hasCustomMarker(dir: File) = customMarkers.any { File(dir, it).exists() }
 
         fun isModelDownloaded(context: Context, modelId: String, isCustom: Boolean = false): Boolean {
             if (isCustom) {
@@ -718,7 +726,10 @@ class ModelRepository private constructor(private val context: Context) {
                 // same bf16 file for both, so they get a single entry.
                 if (DitEngine.usesConvRotWeights()) add(createAnimaTurboModel(context, baseUrl, gptaq = true))
                 add(createAnimaTurboModel(context, baseUrl))
-                VideoModel.entries.forEach { add(it.model(context, baseUrl)) }
+                val modelsDir = Model.getModelsDir(context)
+                VideoModel.entries.forEach {
+                    if (!VideoModel.conflictsWithImport(File(modelsDir, it.id))) add(it.model(context, baseUrl))
+                }
             }
             if (isSdxlCapableSoc(getDeviceSoc())) {
                 add(createIllustriousV16Model())
@@ -1277,16 +1288,15 @@ class ModelRepository private constructor(private val context: Context) {
             "z_image_turbo", "flux2_klein_4b", "flux2_klein_9b", "qwen_image_2_1",
             "flux3_image_klein", "qwen_image_2_1_turbo", "krea_2_turbo",
             "anima_turbo_v1_2", "anima_turbo_v1_2_gptaq",
-            "fastwan", "fasth3",
         )
 
-        // Case-sensitive like app storage (ext4). Pass ignoreCase where the
-        // models live on storage that ignores case (ModelStorage.ignoresCase):
-        // there "AnythingV5" is the built-in "anythingv5" folder.
-        fun isReservedModelId(id: String, ignoreCase: Boolean = false): Boolean = if (ignoreCase) {
-            RESERVED_MODEL_IDS.any { it.equals(id, ignoreCase = true) }
-        } else {
-            id in RESERVED_MODEL_IDS
+        // Reserve video IDs for new imports only. scanCustomModels still
+        // recognizes existing imports with these names. Shared storage
+        // ignores case, so check both sets with the same comparison.
+        fun isReservedModelId(id: String, ignoreCase: Boolean = false): Boolean {
+            if (VideoModel.isPackageId(id, ignoreCase)) return true
+            if (!ignoreCase) return id in RESERVED_MODEL_IDS
+            return RESERVED_MODEL_IDS.any { it.equals(id, ignoreCase = true) }
         }
 
         @SuppressLint("StaticFieldLeak")

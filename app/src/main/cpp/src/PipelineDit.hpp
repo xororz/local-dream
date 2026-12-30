@@ -174,12 +174,7 @@ class PipelineDit : public Pipeline {
     GenerationResult result;
     dit_gen_params params{};
     if (video) {
-      const bool wan = kind_ == DIT_MODEL_FASTWAN;
-      params.video_frames = req.video_frames ? req.video_frames : (wan ? 121 : 243);
-      if (req.width <= 0 || req.height <= 0 || req.width % 32 || req.height % 32)
-        throw std::invalid_argument("Video width and height must be positive multiples of 32");
-      if (params.video_frames < 5 || (wan ? params.video_frames % 4 != 1 : params.video_frames % 17 != 5))
-        throw std::invalid_argument(wan ? "FastWan requires 4n+1 frames" : "FastH3 requires 17n+5 frames");
+      params.video_frames = req.video_frames;
       // Use an unlinked, seekable file for MediaMuxer. The request never
       // supplies a filesystem path and cancellation closes the last handle.
       auto path = (std::filesystem::temp_directory_path() / "video-XXXXXX").string();

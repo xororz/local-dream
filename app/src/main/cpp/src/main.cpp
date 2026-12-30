@@ -107,9 +107,12 @@ struct ServerOptions {
   bool isAnima() const { return type == ModelType::kAnima; }
   bool isMnn() const { return type == ModelType::kSd15Cpu || type == ModelType::kSdxlMnn; }
   // DiT formats served by libdit_engine.so: no fixed canvas, no QNN contexts.
-  bool isVideo() const {
-    return type == ModelType::kFastWan || type == ModelType::kFastH3;
+  VideoType videoType() const {
+    if (type == ModelType::kFastWan) return VideoType::FastWan;
+    if (type == ModelType::kFastH3) return VideoType::FastH3;
+    return VideoType::None;
   }
+  bool isVideo() const { return videoType() != VideoType::None; }
   bool isDit() const {
     return type == ModelType::kZImage || type == ModelType::kFlux2Klein ||
            type == ModelType::kQwenImage21 || type == ModelType::kKrea2Turbo ||
@@ -535,15 +538,16 @@ static std::string encodeResultImage(const GenerationResult &result,
 // and QNN upscaling must not compete for HTP memory in the same process.
 static std::mutex g_generation_mutex;
 
-static void registerGenerateEndpoint(httplib::Server &svr, Pipeline *pipeline) {
-  svr.Post("/generate", [pipeline](const httplib::Request &request,
-                                   httplib::Response &res) {
+static void registerGenerateEndpoint(httplib::Server &svr, Pipeline *pipeline,
+                                     VideoType video) {
+  svr.Post("/generate", [pipeline, video](const httplib::Request &request,
+                                          httplib::Response &res) {
     try {
       auto json = nlohmann::json::parse(request.body);
       auto req = std::make_shared<GenerationRequest>(parseGenerationRequest(
           json, pipeline->isSdxl(), pipeline->isAnima(),
           pipeline->supportsImg2Img(), pipeline->supportsReferenceEditing(),
-          pipeline->supportsUltrafix()));
+          pipeline->supportsUltrafix(), video));
 
       std::cout << "Req Rcvd: P:" << req->prompt
                 << " NP:" << req->negative_prompt << " S:" << req->steps
@@ -984,7 +988,7 @@ int main(int argc, char **argv) {
     res.status = 200;
   });
 
-  if (pipeline) registerGenerateEndpoint(svr, pipeline.get());
+  if (pipeline) registerGenerateEndpoint(svr, pipeline.get(), opts.videoType());
   registerUpscaleEndpoint(svr);
   if (text_encoder && !opts.isVideo()) registerTokenizeEndpoint(svr, text_encoder.get());
 

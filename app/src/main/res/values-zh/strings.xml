@@ -547,6 +547,7 @@
     <string name="fasth3_description">文生有声视频 · 4 步</string>
     <string name="video_swap_size">交换宽高</string>
     <string name="video_seconds">时长（秒）</string>
+    <string name="video_vsa_limit">当前设置超出 FastH3 的限制。请降低分辨率、缩短时长或精简提示词。</string>
     <string name="video_frames">%1$d 帧 · %2$d 帧/秒 · 实际时长 %3$.2f 秒</string>
     <string name="video_prompt">视频提示词</string>
     <string name="generate_video">生成视频</string>

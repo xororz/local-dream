@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -59,7 +60,8 @@ struct Track {
 };
 
 inline Track encode(AMediaMuxer *mux, const sd_image_t *frames, int count,
-                    int fps, const sd_audio_t *audio) {
+                    int fps, const sd_audio_t *audio, const std::function<void()> &check_cancelled) {
+  check_cancelled();
   const char *mime = audio ? "audio/mp4a-latm" : "video/avc";
   Format format(AMediaFormat_new(), AMediaFormat_delete);
   AMediaFormat_setString(format.get(), AMEDIAFORMAT_KEY_MIME, mime);
@@ -97,6 +99,7 @@ inline Track encode(AMediaMuxer *mux, const sd_image_t *frames, int count,
   bool eos = false;
   int idle = 0;
   for (;;) {
+    check_cancelled();
     const auto in = eos ? -1 : AMediaCodec_dequeueInputBuffer(c, 5000);
     if (in >= 0) {
       idle = 0;
@@ -152,7 +155,7 @@ inline Track encode(AMediaMuxer *mux, const sd_image_t *frames, int count,
 }
 
 inline void writeMp4(int fd, const sd_image_t *frames, int count, int fps,
-                     const sd_audio_t *audio) {
+                     const sd_audio_t *audio, const std::function<void()> &check_cancelled) {
   // The backend runs as a native executable. MediaCodec needs a Binder
   // thread pool for its callbacks, which an Android app process starts for us.
   static void *binder = dlopen("libbinder_ndk.so", RTLD_NOW);
@@ -161,11 +164,12 @@ inline void writeMp4(int fd, const sd_image_t *frames, int count, int fps,
   start();
   Muxer mux(AMediaMuxer_new(fd, AMEDIAMUXER_OUTPUT_FORMAT_MPEG_4), AMediaMuxer_delete);
   if (!mux) throw std::runtime_error("Cannot open MP4 muxer");
-  auto video = encode(mux.get(), frames, count, fps, nullptr);
-  auto sound = audio ? encode(mux.get(), frames, count, fps, audio) : Track{};
+  auto video = encode(mux.get(), frames, count, fps, nullptr, check_cancelled);
+  auto sound = audio ? encode(mux.get(), frames, count, fps, audio, check_cancelled) : Track{};
   check(AMediaMuxer_start(mux.get()), "Start MP4 muxer");
   size_t v = 0, a = 0;
   while (v < video.samples.size() || a < sound.samples.size()) {
+    check_cancelled();
     const bool nextVideo = a == sound.samples.size() ||
         (v < video.samples.size() &&
          video.samples[v].info.presentationTimeUs <= sound.samples[a].info.presentationTimeUs);

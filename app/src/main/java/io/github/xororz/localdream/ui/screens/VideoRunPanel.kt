@@ -27,8 +27,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -67,6 +67,7 @@ internal fun VideoRunPanel(
 ) {
     val context = LocalContext.current
     val running = state is GenerationState.Progress
+    val fitsVsa = video.fitsVsa(width, height, seconds, prompt.text)
     Scaffold(
         modifier = modifier,
         topBar = {
@@ -160,6 +161,9 @@ internal fun VideoRunPanel(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (!fitsVsa) {
+                    Text(stringResource(R.string.video_vsa_limit), color = MaterialTheme.colorScheme.error)
+                }
             }
             if (loading) {
                 Text(stringResource(R.string.loading_model))
@@ -174,7 +178,7 @@ internal fun VideoRunPanel(
             } else {
                 Button(
                     onClick = onGenerate,
-                    enabled = ready && prompt.text.isNotBlank(),
+                    enabled = ready && fitsVsa && prompt.text.isNotBlank(),
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text(stringResource(R.string.generate_video)) }
             }
