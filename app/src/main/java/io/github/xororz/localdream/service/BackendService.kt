@@ -11,6 +11,7 @@ import io.github.xororz.localdream.data.DitEngine
 import io.github.xororz.localdream.data.DitResolution
 import io.github.xororz.localdream.data.Model
 import io.github.xororz.localdream.data.ModelStorage
+import io.github.xororz.localdream.data.VideoModel
 import io.github.xororz.localdream.utils.LocalNetworkPermission
 import java.io.File
 import java.io.IOException
@@ -93,7 +94,7 @@ class BackendService : Service() {
         // --type values served by the downloadable DiT engine.
         fun isDitBackend(backendType: String): Boolean = backendType == "zimage" ||
             backendType == "klein" || backendType == "qwen21" || backendType == "krea2turbo" ||
-            backendType == "animadit"
+            backendType == "animadit" || VideoModel.fromKind(backendType) != null
 
         // One reused dir, stamped with the SDK it holds. Per-file copying only
         // refreshes libs whose size changed, so an SDK bump would otherwise
@@ -220,8 +221,9 @@ class BackendService : Service() {
         val backendType = intent.getStringExtra("backendType") ?: return null
         val requestedWidth = intent.getIntExtra("width", 512)
         val requestedHeight = intent.getIntExtra("height", 512)
-        val width = if (isDitBackend(backendType)) DitResolution.snap(requestedWidth) else requestedWidth
-        val height = if (isDitBackend(backendType)) DitResolution.snap(requestedHeight) else requestedHeight
+        val imageDit = isDitBackend(backendType) && VideoModel.fromKind(backendType) == null
+        val width = if (imageDit) DitResolution.snap(requestedWidth) else requestedWidth
+        val height = if (imageDit) DitResolution.snap(requestedHeight) else requestedHeight
         if (width != requestedWidth || height != requestedHeight) {
             Log.w(
                 TAG,
@@ -640,6 +642,10 @@ class BackendService : Service() {
                 Log.w("LibPath", "Failed to resolve Mali paths: ${e.message}")
             }
             val systemLibPathsStr = systemLibPaths.joinToString(":")
+            if (VideoModel.fromKind(backendType) != null) {
+                env["TMPDIR"] = cacheDir.absolutePath
+                env["GGML_HEXAGON_MBUF"] = "512"
+            }
             env["LD_LIBRARY_PATH"] = systemLibPathsStr
             env["DSP_LIBRARY_PATH"] = runtimeDir.absolutePath
             if (ditEngineDir != null) {

@@ -2,6 +2,9 @@
 #define PIPELINEDIT_HPP
 
 #include <dlfcn.h>
+#include <unistd.h>
+
+#include <filesystem>
 
 #include <chrono>
 #include <string>
@@ -72,6 +75,11 @@ class PipelineDit : public Pipeline {
     params.llm_vision_path =
         llm_vision_path_.empty() ? nullptr : llm_vision_path_.c_str();
     params.vae_path = vae_path_.c_str();
+    std::string audio_path;
+    if (kind_ == DIT_MODEL_FASTH3) {
+      audio_path = (std::filesystem::path(vae_path_).parent_path() / "audio_vae.safetensors").string();
+      params.audio_vae_path = audio_path.c_str();
+    }
     params.backend = backend_.c_str();
     params.params_backend = params_backend_.c_str();
     params.n_threads = n_threads_;
@@ -116,8 +124,9 @@ class PipelineDit : public Pipeline {
       throw std::invalid_argument(
           "native reference editing is not supported by this DiT model");
 
+    const bool video = kind_ == DIT_MODEL_FASTWAN || kind_ == DIT_MODEL_FASTH3;
     api_->set_preview_interval(
-        ctx_, req.show_diffusion_process ? req.show_diffusion_stride : 0);
+        ctx_, !video && req.show_diffusion_process ? req.show_diffusion_stride : 0);
 
     // img2img/inpaint arrives as planar float CHW in [-1,1]; the engine takes
     // packed RGB8, the same layout it hands back.
@@ -162,7 +171,24 @@ class PipelineDit : public Pipeline {
       }
     }
 
+    GenerationResult result;
     dit_gen_params params{};
+    if (video) {
+      params.video_frames = req.video_frames;
+      // Use an unlinked, seekable file for MediaMuxer. The request never
+      // supplies a filesystem path and cancellation closes the last handle.
+      auto path = (std::filesystem::temp_directory_path() / "video-XXXXXX").string();
+      const int fd = mkstemp(path.data());
+      if (fd < 0) throw std::runtime_error("Cannot create video output");
+      unlink(path.c_str());
+      result.video.reset(fdopen(fd, "w+b"), [](FILE *f) { if (f) fclose(f); });
+      if (!result.video) {
+        close(fd);
+        throw std::runtime_error("Cannot open video output");
+      }
+      params.video_fd = fd;
+      if (safety_interpreter_) params.filter_frame = &PipelineDit::filterFrame;
+    }
     params.prompt = req.prompt.c_str();
     params.negative_prompt = req.negative_prompt.c_str();
     params.width = req.width;
@@ -204,7 +230,7 @@ class PipelineDit : public Pipeline {
         (params.init_image_rgb != nullptr ? 1 : 0);
     Callbacks callbacks{&req, &progress_callback, nullptr, {}, 0, 0, 0, false,
                         native_edit && params.init_image_rgb == nullptr,
-                        pre_sample_steps};
+                        pre_sample_steps, this};
     const auto start = std::chrono::high_resolution_clock::now();
 
     uint8_t *out_pixels = nullptr;
@@ -233,7 +259,6 @@ class PipelineDit : public Pipeline {
       throw std::runtime_error("DiT returned unsupported channel count: " +
                                std::to_string(out_channels));
     }
-    GenerationResult result;
     result.image_data.assign(
         out_pixels, out_pixels + static_cast<size_t>(out_width) * out_height *
                                      out_channels);
@@ -245,7 +270,7 @@ class PipelineDit : public Pipeline {
     }
     // generate() is overridden wholesale here, so the base class's safety pass
     // never runs on its own; the filter build depends on this call.
-    applySafetyChecker(result.image_data, out_width, out_height, out_channels);
+    if (!video) applySafetyChecker(result.image_data, out_width, out_height, out_channels);
     result.width = out_width;
     result.height = out_height;
     result.channels = out_channels;
@@ -303,7 +328,21 @@ class PipelineDit : public Pipeline {
     bool sampling_started = false;
     bool full_sampling_schedule = false;
     int pre_sample_steps = 0;
+    PipelineDit *pipeline;
   };
+
+  static bool filterFrame(uint8_t *rgb, int width, int height, void *data) {
+    auto *cb = static_cast<Callbacks *>(data);
+    try {
+      std::vector<uint8_t> pixels(rgb, rgb + static_cast<size_t>(width) * height * 3);
+      cb->pipeline->applySafetyChecker(pixels, width, height);
+      std::copy(pixels.begin(), pixels.end(), rgb);
+      return true;
+    } catch (...) {
+      cb->pending = std::current_exception();
+      return false;
+    }
+  }
 
   static std::vector<uint8_t> planarFloatToRgb(const std::vector<float> &planar,
                                                int width, int height) {

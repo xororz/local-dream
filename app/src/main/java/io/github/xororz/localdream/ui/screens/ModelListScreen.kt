@@ -2309,7 +2309,8 @@ fun ModelCard(
                             label = if (model.runOnCpu) {
                                 "128~512"
                             } else {
-                                "${model.generationSize}×${model.generationSize}"
+                                model.videoModel?.defaultResolution?.toString()
+                                    ?: "${model.generationSize}×${model.generationSize}"
                             },
                             color = secondaryContent,
                         )

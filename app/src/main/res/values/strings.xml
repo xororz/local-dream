@@ -554,4 +554,13 @@
     <string name="model_storage_name_clash">The Download folder does not tell upper and lower case apart, so these would overwrite another model or embedding: %1$s. Rename or delete them first.</string>
     <string name="model_storage_conflict">%1$s already contains %2$s. Delete one of the copies, then try again.</string>
     <string name="model_storage_moving_blocked">Models are being moved. Try again once the move has finished.</string>
+    <string name="fastwan_description">Text to video · 3 steps</string>
+    <string name="fasth3_description">Text to video with audio · 4 steps</string>
+    <string name="video_swap_size">Swap width and height</string>
+    <string name="video_seconds">Duration (s)</string>
+    <string name="video_vsa_limit">This combination exceeds the FastH3 limit. Reduce the resolution, shorten the video or use a shorter prompt.</string>
+    <string name="video_frames">Frames %1$d · %2$d fps · %3$.2f s</string>
+    <string name="video_prompt">Video prompt</string>
+    <string name="generate_video">Generate video</string>
+    <string name="video_saved">Video saved to gallery</string>
 </resources>

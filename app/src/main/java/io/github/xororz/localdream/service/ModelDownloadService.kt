@@ -11,6 +11,7 @@ import androidx.core.app.NotificationCompat
 import io.github.xororz.localdream.R
 import io.github.xororz.localdream.data.Model
 import io.github.xororz.localdream.data.ModelStorage
+import io.github.xororz.localdream.data.VideoModel
 import io.github.xororz.localdream.utils.Http
 import java.io.File
 import java.io.FileOutputStream
@@ -263,7 +264,9 @@ class ModelDownloadService : Service() {
         markerFile: String?,
     ) = withContext(Dispatchers.IO) {
         require(fileNames.isNotEmpty()) { "empty package file list" }
-        val modelDir = File(getModelsDir(), modelId).apply { mkdirs() }
+        val modelDir = File(getModelsDir(), modelId)
+        if (VideoModel.conflictsWithImport(modelDir)) throw IOException(getString(R.string.rename_name_exists))
+        modelDir.mkdirs()
         val base = baseUrl.removeSuffix("/")
 
         // Entries are "<remote path>|<name on disk>": the parts of a package
@@ -317,6 +320,7 @@ class ModelDownloadService : Service() {
     private fun discardPartialFiles(modelType: String, modelId: String) {
         if (modelType != TYPE_MULTI_FILE) return
         val modelDir = File(getModelsDir(), modelId)
+        if (VideoModel.conflictsWithImport(modelDir)) return
         modelDir.listFiles { file -> file.isFile && file.name.endsWith(".part") }
             ?.forEach { part ->
                 if (part.delete()) Log.i(TAG, "Removed partial file ${part.name}")

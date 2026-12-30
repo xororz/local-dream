@@ -2,6 +2,7 @@ package io.github.xororz.localdream.utils
 
 import android.content.Context
 import android.util.Log
+import io.github.xororz.localdream.data.Model
 import io.github.xororz.localdream.data.ModelRepository
 import io.github.xororz.localdream.data.ModelStorage
 import io.github.xororz.localdream.service.ModelDownloadService
@@ -35,10 +36,6 @@ import kotlinx.coroutines.withContext
  */
 object TempCleaner {
     private const val TAG = "TempCleaner"
-    private val modelMarkers = listOf(
-        "finished", "npucustom", "SDXL", "ANIMA",
-        "ZIMAGE", "KLEIN", "QWEN_IMAGE_2_1", "KREA_2_TURBO", "ANIMA_DIT",
-    )
 
     /** Total size in bytes of everything [clean] would remove right now. */
     suspend fun scan(context: Context): Long = withContext(Dispatchers.IO) {
@@ -111,7 +108,7 @@ object TempCleaner {
         if (name.startsWith("upscaler") || File(entry, "upscaler.bin").exists()) return true
         // Custom models are only listed once one of these markers is written,
         // so a marker-less dir is an unusable, half-finished import.
-        return modelMarkers.any { File(entry, it).exists() }
+        return Model.hasCustomMarker(entry)
     }
 
     private fun sizeOf(file: File): Long = if (file.isDirectory) {

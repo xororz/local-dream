@@ -3,12 +3,17 @@ package io.github.xororz.localdream.service
 import android.app.*
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.os.IBinder
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.graphics.createBitmap
@@ -16,6 +21,7 @@ import io.github.xororz.localdream.R
 import io.github.xororz.localdream.utils.Http
 import io.github.xororz.localdream.utils.LocalNetworkPermission
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStreamReader
@@ -99,7 +105,7 @@ class BackgroundGenerationService : Service() {
         object Idle : GenerationState()
         data class Progress(val progress: Float, val intermediateImage: Bitmap? = null) : GenerationState()
 
-        data class Complete(val bitmap: Bitmap, val seed: Long?) : GenerationState()
+        data class Complete(val bitmap: Bitmap, val seed: Long?, val videoUri: Uri? = null) : GenerationState()
         data class Error(val message: String) : GenerationState()
     }
 
@@ -258,6 +264,7 @@ class BackgroundGenerationService : Service() {
                 ultrafix,
                 ultrafixTileSize,
                 backendHost,
+                intent.getIntExtra("video_frames", 0),
             )
         }
 
@@ -285,7 +292,9 @@ class BackgroundGenerationService : Service() {
         ultrafix: Boolean,
         ultrafixTileSize: Int,
         backendHost: String,
+        videoFrames: Int,
     ) = withContext(Dispatchers.IO) {
+        val expectVideo = videoFrames > 0
         // Set once the complete event is fully handled; a socket teardown
         // racing the service shutdown after that point is not an error.
         var completed = false
@@ -294,7 +303,7 @@ class BackgroundGenerationService : Service() {
 
             val preferences =
                 applicationContext.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
-            val showProcess = preferences.getBoolean("show_diffusion_process", false)
+            val showProcess = !expectVideo && preferences.getBoolean("show_diffusion_process", false)
             val showStride = preferences.getInt("show_diffusion_stride", 1)
 
             val jsonObject = JSONObject().apply {
@@ -307,6 +316,7 @@ class BackgroundGenerationService : Service() {
                 put("preview_format", "jpeg")
                 put("width", width)
                 put("height", height)
+                if (expectVideo) put("video_frames", videoFrames)
                 put("denoise_strength", denoiseStrength)
                 put("use_opencl", useOpenCL)
                 put("scheduler", scheduler)
@@ -350,6 +360,7 @@ class BackgroundGenerationService : Service() {
                 response.body?.let { responseBody ->
                     Log.d("BgGenService", "Reading streaming response")
 
+                    val video = if (expectVideo) ByteArrayOutputStream() else null
                     val reader = BufferedReader(InputStreamReader(responseBody.byteStream()))
                     var messageCount = 0
                     // Reused across progress previews: with the diffusion
@@ -373,6 +384,11 @@ class BackgroundGenerationService : Service() {
                             messageCount++
 
                             when (message.optString("type")) {
+                                "video" -> {
+                                    val output = video ?: throw IOException("Unexpected video response")
+                                    output.write(Base64.getDecoder().decode(message.getString("data")))
+                                }
+
                                 "progress" -> {
                                     val step = message.optInt("step")
                                     val totalSteps = message.optInt("total_steps")
@@ -512,6 +528,7 @@ class BackgroundGenerationService : Service() {
                                         GenerationState.Complete(
                                             bitmap,
                                             returnedSeed,
+                                            video?.let { saveVideo(it) },
                                         ),
                                     )
 
@@ -580,6 +597,33 @@ class BackgroundGenerationService : Service() {
             stopSelf()
         } finally {
             activeCall = null
+        }
+    }
+
+    private fun saveVideo(video: ByteArrayOutputStream): Uri {
+        if (video.size() == 0) throw IOException("No video data")
+        val metadata = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, "LocalDream_${System.currentTimeMillis()}.mp4")
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/LocalDream")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+        }
+        val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, metadata)
+            ?: throw IOException("Cannot create video")
+        try {
+            val output = contentResolver.openOutputStream(uri) ?: throw IOException("Cannot open video")
+            output.use { video.writeTo(it) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                metadata.clear()
+                metadata.put(MediaStore.Video.Media.IS_PENDING, 0)
+                contentResolver.update(uri, metadata, null, null)
+            }
+            return uri
+        } catch (e: Exception) {
+            contentResolver.delete(uri, null, null)
+            throw e
         }
     }
 

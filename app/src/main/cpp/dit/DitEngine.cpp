@@ -7,6 +7,7 @@
 #include "DitEngine.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,7 @@
 
 #include "ggml-backend.h"
 #include "stable-diffusion.h"
+#include "VideoWriter.h"
 
 namespace {
 
@@ -115,7 +117,7 @@ void forward_log(enum sd_log_level_t level, const char *text, void *) {
     g_active.ctx->compute_limit_hit = true;  // logged by the sd.cpp compute-limit patch
   }
   if (g_active.ctx && text) {
-    if (std::strstr(text, "generating image:")) {
+    if (std::strstr(text, "generating image:") || std::strstr(text, "generate_video ")) {
       g_active.sampling = true;
     } else if (std::strstr(text, "sampling completed") ||
                std::strstr(text, "Diffusion model sampling failed")) {
@@ -273,7 +275,13 @@ dit_ctx *engine_create(const dit_ctx_params *params) {
   sd_ctx_params_t sd_params;
   sd_ctx_params_init(&sd_params);
   sd_params.diffusion_model_path = params->diffusion_model_path;
-  sd_params.llm_path = params->llm_path;
+  const bool wan = params->kind == DIT_MODEL_FASTWAN;
+  const bool h3 = params->kind == DIT_MODEL_FASTH3;
+  if (wan)
+    sd_params.t5xxl_path = params->llm_path;
+  else
+    sd_params.llm_path = params->llm_path;
+  sd_params.audio_vae_path = params->audio_vae_path;
   sd_params.llm_vision_path = params->llm_vision_path;
   sd_params.vae_path = params->vae_path;
   sd_params.n_threads = params->n_threads > 0 ? params->n_threads : 4;
@@ -290,7 +298,15 @@ dit_ctx *engine_create(const dit_ctx_params *params) {
   // With a single HTP device, size --max-vram from the measured HTP window and make the DiT
   // evictable when it cannot stay mapped next to its activations.
   HtpAutoBudget auto_budget;
-  if (htp_auto_budget(params, &auto_budget)) {
+  if (wan) {
+    // Keep the 5B DiT intact and release each component between stages.
+    sd_params.params_backend = "all=disk";
+    sd_params.disable_segmented_compute = true;
+  } else if (h3) {
+    sd_params.backend = "all=HTP0";
+    sd_params.params_backend = "te=disk,diffusion=disk";
+    sd_params.max_vram = "7";
+  } else if (htp_auto_budget(params, &auto_budget)) {
     sd_params.max_vram = auto_budget.max_vram.c_str();
     if (auto_budget.params_disk) sd_params.params_backend = "all=disk";
   }
@@ -319,6 +335,36 @@ void engine_destroy(dit_ctx *ctx) {
   if (!ctx) return;
   if (ctx->sd) free_sd_ctx(ctx->sd);
   delete ctx;
+}
+
+bool sample_video(dit_ctx *ctx, const dit_gen_params &params, sd_image_t **frames,
+                  int *count, sd_audio_t **audio) {
+  const bool wan = ctx->kind == DIT_MODEL_FASTWAN;
+  float wan_sigmas[] = {1.f, 0.757f, 0.522f, 0.f};
+  float h3_sigmas[] = {0.99991659f, 0.97283256f, 0.92307692f, 0.8f, 0.f};
+  sd_vid_gen_params_t gen;
+  sd_vid_gen_params_init(&gen);
+  gen.prompt = params.prompt;
+  gen.negative_prompt = params.negative_prompt;
+  gen.seed = params.seed;
+  gen.width = params.width;
+  gen.height = params.height;
+  gen.video_frames = params.video_frames;
+  gen.fps = 24;
+  auto &sample = gen.sample_params;
+  sample.guidance.txt_cfg = sample.guidance.img_cfg = 1.f;
+  sample.sample_method = wan ? LCM_SAMPLE_METHOD : EULER_SAMPLE_METHOD;
+  sample.custom_sigmas = wan ? wan_sigmas : h3_sigmas;
+  sample.custom_sigmas_count = wan ? std::size(wan_sigmas) : std::size(h3_sigmas);
+  sample.sample_steps = sample.custom_sigmas_count - 1;
+  if (wan) {
+    gen.vae_tiling_params.temporal_tiling = true;
+    gen.vae_tiling_params.extra_tiling_args = "temporal_tile_frames=1";
+  } else {
+    sample.flow_shift = 12.f;
+  }
+  g_active.sampling_steps = sample.sample_steps;
+  return generate_video(ctx->sd, &gen, frames, count, audio) && *count == gen.video_frames;
 }
 
 bool engine_generate(dit_ctx *ctx, const dit_gen_params *params, dit_progress_cb progress,
@@ -431,7 +477,11 @@ bool engine_generate(dit_ctx *ctx, const dit_gen_params *params, dit_progress_cb
 
   sd_image_t *images = nullptr;
   int image_count = 0;
-  const bool ok = generate_image(ctx->sd, &gen, &images, &image_count);
+  const bool video_model = ctx->kind == DIT_MODEL_FASTWAN || ctx->kind == DIT_MODEL_FASTH3;
+  sd_audio_t *audio = nullptr;
+  const bool ok = video_model ? sample_video(ctx, *params, &images, &image_count, &audio)
+                              : generate_image(ctx->sd, &gen, &images, &image_count);
+  std::unique_ptr<sd_audio_t, decltype(&free_sd_audio)> sound(audio, free_sd_audio);
 
   sd_set_progress_callback(nullptr, nullptr);
   sd_set_preview_callback(nullptr, PREVIEW_NONE, 0, false, false, nullptr);
@@ -443,8 +493,8 @@ bool engine_generate(dit_ctx *ctx, const dit_gen_params *params, dit_progress_cb
   // The final DSP batch can fail in synchronize(), after ggml reported success.
   // Discard any pixels returned by sd.cpp in that case.
   ctx->htp_lost = htp_session_lost(ctx->htp_dev_name);
-  if (ctx->htp_lost || !ok || image_count < 1 || !images || !images[0].data) {
-    ctx->last_error = cancelled ? "cancelled" : "generate_image failed";
+  if (ctx->htp_lost || cancelled || !ok || image_count < 1 || !images || !images[0].data) {
+    ctx->last_error = cancelled ? "cancelled" : (video_model ? "generate_video failed" : "generate_image failed");
     if (!cancelled && ctx->htp_lost) {
       ctx->last_error = kHtpSessionLostMsg;
     } else if (!cancelled && ctx->compute_limit_hit) {
@@ -469,6 +519,37 @@ bool engine_generate(dit_ctx *ctx, const dit_gen_params *params, dit_progress_cb
                       std::to_string(image.channel);
     free_sd_images(images, image_count);
     return false;
+  }
+
+  if (video_model) {
+    try {
+      if (ctx->kind == DIT_MODEL_FASTH3 && !sound)
+        throw std::runtime_error("FastH3 audio decode failed");
+      // sd.cpp is done, but the client can still interrupt filtering, encoding
+      // or muxing. Use the same auxiliary progress callback without sending
+      // an SSE event for every frame or codec poll.
+      using Clock = std::chrono::steady_clock;
+      auto next_check = Clock::now();
+      auto check_cancelled = [&] {
+        if (!progress || Clock::now() < next_check) return;
+        if (!progress(0, 0, 0.f, user_data))
+          throw std::runtime_error("cancelled");
+        next_check = Clock::now() + std::chrono::milliseconds(100);
+      };
+      for (int i = 0; i < image_count; ++i) {
+        check_cancelled();
+        auto &frame = images[i];
+        if (!frame.data || frame.width != image.width || frame.height != image.height || frame.channel != 3)
+          throw std::runtime_error("Invalid generated video frame");
+        if (params->filter_frame && !params->filter_frame(frame.data, image.width, image.height, user_data))
+          throw std::runtime_error("Frame filter failed");
+      }
+      video::writeMp4(params->video_fd, images, image_count, 24, sound.get(), check_cancelled);
+    } catch (const std::exception &e) {
+      ctx->last_error = e.what();
+      free_sd_images(images, image_count);
+      return false;
+    }
   }
 
   // Transfer the original interleaved allocation. In particular, preserve

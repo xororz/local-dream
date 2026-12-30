@@ -126,8 +126,7 @@ data class Model(
     val isCustom: Boolean = false,
     val isSdxl: Boolean = false,
     val isAnima: Boolean = false,
-    // DiT packages run by libdit_engine.so: "zimage", "klein", "qwen21", "krea2turbo"
-    // or "animadit" (Anima on the DiT engine; the QNN Anima package is isAnima).
+    // The backend type for image and video packages run by libdit_engine.so.
     val ditKind: String = "",
     // Files that make up a package downloaded file-by-file rather than as one
     // zip, as "<path under baseUrl>|<name on disk>" pairs. Used by the DiT
@@ -137,6 +136,7 @@ data class Model(
     val packageFiles: List<String> = emptyList(),
 ) {
     val isDit: Boolean get() = ditKind.isNotEmpty()
+    val videoModel: VideoModel? get() = VideoModel.fromKind(ditKind)
 
     // Per-field priority: code defaults > config.json > global defaults.
     val defaults: GenerationDefaults
@@ -152,7 +152,7 @@ data class Model(
     // These DiT models use RoPE, so the run screen uses
     // independent width/height controls instead of a fixed canvas plus padding.
     val supportsFreeResolution: Boolean
-        get() = isDit
+        get() = isDit && videoModel == null
 
     // Backend --type value; each type implies the full model file layout.
     val backendType: String
@@ -201,6 +201,7 @@ data class Model(
     suspend fun deleteModel(context: Context, keepHistory: Boolean = true): Boolean = withContext(Dispatchers.IO) {
         try {
             val modelDir = File(getModelsDir(context), id)
+            if (!isCustom && VideoModel.conflictsWithImport(modelDir)) return@withContext false
             val generationPreferences = GenerationPreferences(context)
 
             if (!keepHistory) {
@@ -412,6 +413,13 @@ data class Model(
 
         fun getModelsDir(context: Context): File = ModelStorage.modelsDir(context)
 
+        private val customMarkers = listOf(
+            "finished", "npucustom", "SDXL", "ANIMA",
+            "ZIMAGE", "KLEIN", "QWEN_IMAGE_2_1", "KREA_2_TURBO", "ANIMA_DIT",
+        )
+
+        internal fun hasCustomMarker(dir: File) = customMarkers.any { File(dir, it).exists() }
+
         fun isModelDownloaded(context: Context, modelId: String, isCustom: Boolean = false): Boolean {
             if (isCustom) {
                 return true
@@ -448,7 +456,7 @@ data class Model(
             "qwen21" -> "QWEN_IMAGE_2_1"
             "krea2turbo" -> "KREA_2_TURBO"
             "animadit" -> "ANIMA_DIT"
-            else -> ""
+            else -> VideoModel.fromKind(ditKind)?.name.orEmpty()
         }
 
         // Upscalers store a single raw weight file; existence must match what
@@ -718,6 +726,10 @@ class ModelRepository private constructor(private val context: Context) {
                 // same bf16 file for both, so they get a single entry.
                 if (DitEngine.usesConvRotWeights()) add(createAnimaTurboModel(context, baseUrl, gptaq = true))
                 add(createAnimaTurboModel(context, baseUrl))
+                val modelsDir = Model.getModelsDir(context)
+                VideoModel.entries.forEach {
+                    if (!VideoModel.conflictsWithImport(File(modelsDir, it.id))) add(it.model(context, baseUrl))
+                }
             }
             if (isSdxlCapableSoc(getDeviceSoc())) {
                 add(createIllustriousV16Model())
@@ -1278,13 +1290,13 @@ class ModelRepository private constructor(private val context: Context) {
             "anima_turbo_v1_2", "anima_turbo_v1_2_gptaq",
         )
 
-        // Case-sensitive like app storage (ext4). Pass ignoreCase where the
-        // models live on storage that ignores case (ModelStorage.ignoresCase):
-        // there "AnythingV5" is the built-in "anythingv5" folder.
-        fun isReservedModelId(id: String, ignoreCase: Boolean = false): Boolean = if (ignoreCase) {
-            RESERVED_MODEL_IDS.any { it.equals(id, ignoreCase = true) }
-        } else {
-            id in RESERVED_MODEL_IDS
+        // Reserve video IDs for new imports only. scanCustomModels still
+        // recognizes existing imports with these names. Shared storage
+        // ignores case, so check both sets with the same comparison.
+        fun isReservedModelId(id: String, ignoreCase: Boolean = false): Boolean {
+            if (VideoModel.isPackageId(id, ignoreCase)) return true
+            if (!ignoreCase) return id in RESERVED_MODEL_IDS
+            return RESERVED_MODEL_IDS.any { it.equals(id, ignoreCase = true) }
         }
 
         @SuppressLint("StaticFieldLeak")

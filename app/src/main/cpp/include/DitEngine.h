@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define DIT_ENGINE_ABI_VERSION 5
+#define DIT_ENGINE_ABI_VERSION 7
 
 // Name of the single symbol the core resolves after dlopen.
 #define DIT_ENGINE_ENTRY_SYMBOL "dit_engine_get_api"
@@ -36,6 +36,8 @@ typedef enum {
   // Anima (Cosmos-Predict2 2B DiT + Qwen3 0.6B + LLM adapter). Not the QNN
   // "anima" type: this one runs the safetensors/ConvRot weights in the engine.
   DIT_MODEL_ANIMA = 5,
+  DIT_MODEL_FASTWAN = 6,
+  DIT_MODEL_FASTH3 = 7,
 } dit_model_kind;
 
 typedef struct {
@@ -46,6 +48,7 @@ typedef struct {
   const char *llm_path;
   const char *llm_vision_path;
   const char *vae_path;
+  const char *audio_vae_path;
   // ggml device spec, e.g. "HTP0" for the Hexagon NPU or "CPU".
   const char *backend;
   // Where to keep model parameters, e.g. "te=disk" to stream the text encoder
@@ -89,6 +92,11 @@ typedef struct {
   // VAE tiling for resolutions whose full decode does not fit; 0 disables.
   int vae_tile_size;
   float vae_tile_overlap;
+  // Video models write an MP4 to this caller-owned descriptor and return
+  // the first frame as the normal RGB result. Filter frames before encoding.
+  int video_fd;
+  int video_frames;
+  bool (*filter_frame)(uint8_t *rgb, int width, int height, void *user_data);
 } dit_gen_params;
 
 // Called for sampling and for long auxiliary work so callers can still cancel

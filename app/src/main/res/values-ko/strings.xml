@@ -543,4 +543,13 @@
     <string name="model_storage_name_clash">Download 폴더는 대소문자를 구분하지 않으므로 다음 이름이 다른 모델이나 임베딩을 덮어씁니다: %1$s. 먼저 이름을 바꾸거나 삭제하세요.</string>
     <string name="model_storage_conflict">%1$s에 이미 %2$s이(가) 있습니다. 하나를 삭제한 뒤 다시 시도하세요.</string>
     <string name="model_storage_moving_blocked">모델을 이동하는 중입니다. 이동이 끝난 뒤 다시 시도하세요.</string>
+    <string name="fastwan_description">텍스트로 동영상 생성 · 3단계</string>
+    <string name="fasth3_description">텍스트로 소리가 있는 동영상 생성 · 4단계</string>
+    <string name="video_swap_size">너비와 높이 바꾸기</string>
+    <string name="video_seconds">길이(초)</string>
+    <string name="video_vsa_limit">현재 설정이 FastH3 한도를 초과합니다. 해상도를 낮추거나 동영상 길이 또는 프롬프트를 줄여 주세요.</string>
+    <string name="video_frames">%1$d프레임 · %2$d fps · %3$.2f초</string>
+    <string name="video_prompt">동영상 프롬프트</string>
+    <string name="generate_video">동영상 생성</string>
+    <string name="video_saved">동영상을 갤러리에 저장했습니다</string>
 </resources>

@@ -16,6 +16,52 @@
 #include "SDUtils.hpp"
 #include "json.hpp"
 
+enum class VideoType { None, FastWan, FastH3 };
+
+// Only video backends have variable frame counts. Validate the effective
+// dimensions (including legacy "size") before opening the generation stream.
+inline void parseVideoSettings(const nlohmann::json &json, VideoType video,
+                               GenerationRequest &req) {
+  const bool wan = video == VideoType::FastWan;
+  if (json.contains("image") || json.contains("mask"))
+    throw std::invalid_argument("Video generation only supports text input");
+  auto read_int = [&](const char *key, int fallback) {
+    auto it = json.find(key);
+    if (it == json.end()) return fallback;
+    if (!it->is_number_integer() || *it < 0 || *it > 2048)
+      throw std::invalid_argument(std::string("Invalid video ") + key);
+    return it->get<int>();
+  };
+  if (json.contains("size")) {
+    req.width = req.height = read_int("size", 0);
+  } else {
+    req.width = read_int("width", wan ? 1280 : 832);
+    req.height = read_int("height", wan ? 704 : 480);
+  }
+  if (req.width < 256 || req.height < 256 || req.width % 32 || req.height % 32)
+    throw std::invalid_argument("Video dimensions must be 256..2048 in steps of 32");
+
+  const int frames = read_int("video_frames", wan ? 121 : 243);
+  if (frames < 5 || (wan ? frames > 361 || frames % 4 != 1
+                         : frames > 362 || frames % 17 != 5))
+    throw std::invalid_argument(wan ? "FastWan requires 4n+1 frames (5..361)"
+                                    : "FastH3 requires 17n+5 frames (5..362)");
+  req.video_frames = frames;
+  if (wan) return;
+
+  // Mirror VideoModel.fitsVsa: H3 packs 4x4x4 tiles of 32px patches.
+  // Text and stereo audio each have a separately padded 64-token prefix.
+  const int latent_frames = 2 + (frames - 5) / 17 * 5;
+  const int video_tiles = ((req.width + 127) / 128) * ((req.height + 127) / 128) *
+                          ((latent_frames + 3) / 4);
+  const int audio_frames = (frames * 40 + 12) / 24;
+  const int audio_tiles = (2 * audio_frames + 63) / 64;
+  // One token per UTF-8 byte is a conservative bound for Qwen's byte BPE.
+  const size_t text_tiles = (req.prompt.size() + 63) / 64;
+  if (video_tiles + audio_tiles + text_tiles > 1024)
+    throw std::invalid_argument("FastH3 VSA limit exceeded. Reduce resolution, duration or prompt length.");
+}
+
 // Builds a GenerationRequest from the /generate JSON body: scalar params,
 // base64 image/mask decoding, the SDXL aspect-ratio padding setup
 // (synthetic canvas, paint-rectangle mask synthesis / intersection), and the
@@ -24,7 +70,8 @@ inline GenerationRequest parseGenerationRequest(const nlohmann::json &json,
                                                 bool sdxl, bool anima,
                                                 bool img2img_available,
                                                 bool reference_edit_available,
-                                                bool ultrafix_supported) {
+                                                bool ultrafix_supported,
+                                                VideoType video) {
   GenerationRequest req;
 
   if (!json.contains("prompt")) throw std::invalid_argument("Missing 'prompt'");
@@ -39,12 +86,13 @@ inline GenerationRequest parseGenerationRequest(const nlohmann::json &json,
   req.seed = json.value(
       "seed", (unsigned)hashSeed(
                   std::chrono::system_clock::now().time_since_epoch().count()));
-  req.width = json.value("width", 512);
-  req.height = json.value("height", 512);
-  if (json.contains("size")) {
-    int size = json.value("size", 512);
-    req.width = size;
-    req.height = size;
+  if (video != VideoType::None) {
+    parseVideoSettings(json, video, req);
+  } else if (json.contains("size")) {
+    req.width = req.height = json.value("size", 512);
+  } else {
+    req.width = json.value("width", 512);
+    req.height = json.value("height", 512);
   }
 
   // --- Ultrafix: tiled img2img over a large upscaled image ----------------

@@ -17,6 +17,7 @@ import io.github.xororz.localdream.data.DitResolution
 import io.github.xororz.localdream.data.Model
 import io.github.xororz.localdream.data.ModelRepository
 import io.github.xororz.localdream.data.PatchScanner
+import io.github.xororz.localdream.data.VideoModel
 import io.github.xororz.localdream.remote.RemoteCatalog
 import io.github.xororz.localdream.remote.RemoteHostInfo
 import io.github.xororz.localdream.remote.RemoteHostServer
@@ -193,7 +194,15 @@ class RemoteHostService : Service() {
                         JSONObject().put("error", "model not found"),
                     )
                 backendType = model.backendType
-                if (model.isDit &&
+                if (model.videoModel != null &&
+                    (!VideoModel.supportsSize(width) || !VideoModel.supportsSize(height))
+                ) {
+                    return RemoteHostServer.Response(
+                        400,
+                        JSONObject().put("error", "Invalid video resolution ${width}x$height"),
+                    )
+                }
+                if (model.supportsFreeResolution &&
                     (!DitResolution.isSupported(width) || !DitResolution.isSupported(height))
                 ) {
                     return RemoteHostServer.Response(

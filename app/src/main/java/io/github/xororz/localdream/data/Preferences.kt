@@ -22,6 +22,7 @@ class GenerationPreferences(private val context: Context) {
     private fun getSeedKey(modelId: String) = stringPreferencesKey("${modelId}_seed")
     private fun getWidthKey(modelId: String) = intPreferencesKey("${modelId}_width")
     private fun getHeightKey(modelId: String) = intPreferencesKey("${modelId}_height")
+    private fun getVideoSecondsKey(modelId: String) = intPreferencesKey("${modelId}_video_seconds")
     private fun getDenoiseStrengthKey(modelId: String) = floatPreferencesKey("${modelId}_denoise_strength")
 
     private fun getUseOpenCLKey(modelId: String) = booleanPreferencesKey("${modelId}_use_opencl")
@@ -131,6 +132,7 @@ class GenerationPreferences(private val context: Context) {
         batchCounts: Int,
         scheduler: String,
         aspectRatio: String = "1:1",
+        videoSeconds: Int? = null,
     ) {
         context.dataStore.edit { preferences ->
             preferences[getPromptKey(modelId)] = prompt
@@ -140,6 +142,7 @@ class GenerationPreferences(private val context: Context) {
             preferences[getSeedKey(modelId)] = seed
             preferences[getWidthKey(modelId)] = width
             preferences[getHeightKey(modelId)] = height
+            if (videoSeconds != null) preferences[getVideoSecondsKey(modelId)] = videoSeconds
             preferences[getDenoiseStrengthKey(modelId)] = denoiseStrength
             preferences[getUseOpenCLKey(modelId)] = useOpenCL
             preferences[getBatchCountsKey(modelId)] = batchCounts
@@ -174,6 +177,7 @@ class GenerationPreferences(private val context: Context) {
                 seed = preferences[getSeedKey(modelId)] ?: global.seed,
                 width = preferences[getWidthKey(modelId)] ?: -1,
                 height = preferences[getHeightKey(modelId)] ?: -1,
+                videoSeconds = preferences[getVideoSecondsKey(modelId)],
                 denoiseStrength = preferences[getDenoiseStrengthKey(modelId)] ?: global.denoiseStrength,
                 useOpenCL = preferences[getUseOpenCLKey(modelId)] ?: false,
                 batchCounts = preferences[getBatchCountsKey(modelId)] ?: global.batchCounts,
@@ -226,6 +230,7 @@ class GenerationPreferences(private val context: Context) {
             preferences.remove(getSeedKey(modelId))
             preferences.remove(getWidthKey(modelId))
             preferences.remove(getHeightKey(modelId))
+            preferences.remove(getVideoSecondsKey(modelId))
             preferences.remove(getDenoiseStrengthKey(modelId))
             preferences.remove(getUseOpenCLKey(modelId))
             preferences.remove(getBatchCountsKey(modelId))
@@ -249,6 +254,7 @@ data class GenerationPrefs(
     val seed: String = GenerationDefaults.GLOBAL.seed,
     val width: Int = -1,
     val height: Int = -1,
+    val videoSeconds: Int? = null,
     val denoiseStrength: Float = GenerationDefaults.GLOBAL.denoiseStrength,
     val useOpenCL: Boolean = false,
     val batchCounts: Int = GenerationDefaults.GLOBAL.batchCounts,

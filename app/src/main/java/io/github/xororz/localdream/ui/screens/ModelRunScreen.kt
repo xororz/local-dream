@@ -152,6 +152,7 @@ import io.github.xororz.localdream.data.TagAutocompleteRepository
 import io.github.xororz.localdream.data.TagMatchType
 import io.github.xororz.localdream.data.TagSuggestion
 import io.github.xororz.localdream.data.UpscalerRepository
+import io.github.xororz.localdream.data.VideoModel
 import io.github.xororz.localdream.service.BackendService
 import io.github.xororz.localdream.service.BackgroundGenerationService
 import io.github.xororz.localdream.service.BackgroundGenerationService.GenerationState
@@ -255,6 +256,7 @@ fun ModelRunScreen(
     } else {
         remember(modelRepository.models) { modelRepository.models.find { it.id == modelId } }
     }
+    val videoModel = model?.videoModel
     val supportsReferenceEditing = model?.ditKind == "klein" ||
         model?.ditKind == "qwen21"
     LaunchedEffect(Unit) {
@@ -429,6 +431,7 @@ fun ModelRunScreen(
             ),
         )
     }
+    var videoSeconds by remember(modelId) { mutableIntStateOf(videoModel?.defaultSeconds ?: 1) }
     var availableResolutions by remember { mutableStateOf<List<Resolution>>(emptyList()) }
     var showResolutionChangeDialog by remember { mutableStateOf(false) }
     var pendingResolution by remember { mutableStateOf<Resolution?>(null) }
@@ -644,6 +647,7 @@ fun ModelRunScreen(
                 batchCounts = batchCounts,
                 scheduler = scheduler,
                 aspectRatio = aspectRatio,
+                videoSeconds = videoModel?.let { videoSeconds },
             )
         }
     }
@@ -715,8 +719,10 @@ fun ModelRunScreen(
     promptField.onTextCommitted = { saveAllFields() }
     negativePromptField.onTextCommitted = { saveAllFields() }
 
-    PromptTokenCountEffect(promptField, backendReady = backendReady, backendHost = backendHost)
-    PromptTokenCountEffect(negativePromptField, backendReady = backendReady, backendHost = backendHost)
+    if (videoModel == null) {
+        PromptTokenCountEffect(promptField, backendReady = backendReady, backendHost = backendHost)
+        PromptTokenCountEffect(negativePromptField, backendReady = backendReady, backendHost = backendHost)
+    }
 
     val onBatchCountsChange = remember {
         { value: Float ->
@@ -1423,7 +1429,12 @@ fun ModelRunScreen(
             // non-1:1 ratio would silently fall back to 1024x1024 anyway.
             aspectRatio = if (useImg2img) prefs.aspectRatio else "1:1"
 
+            if (videoModel != null) {
+                videoSeconds = prefs.videoSeconds?.takeIf { it in VideoModel.durations } ?: videoModel.defaultSeconds
+            }
             currentWidth = when {
+                videoModel != null -> prefs.width.takeIf(VideoModel::supportsSize) ?: videoModel.defaultWidth
+
                 model.usesFixedCanvas -> 1024
 
                 prefs.width == -1 -> defaultGenerationSize(
@@ -1435,6 +1446,8 @@ fun ModelRunScreen(
                 else -> if (model.isDit) snapDitSize(prefs.width.toFloat()) else prefs.width
             }
             currentHeight = when {
+                videoModel != null -> prefs.height.takeIf(VideoModel::supportsSize) ?: videoModel.defaultHeight
+
                 model.usesFixedCanvas -> 1024
 
                 prefs.height == -1 -> defaultGenerationSize(
@@ -1551,6 +1564,12 @@ fun ModelRunScreen(
             }
 
             is GenerationState.Complete -> {
+                if (state.videoUri != null) {
+                    isRunning = false
+                    generationStartTime = null
+                    BackgroundGenerationService.markBitmapConsumed()
+                    return@LaunchedEffect
+                }
                 intermediateBitmap = null
                 withContext(Dispatchers.Main) {
                     Log.d("ModelRunScreen", "update bitmap")
@@ -1917,6 +1936,47 @@ fun ModelRunScreen(
             delay(500)
             awaitBackendReady()
         }
+    }
+
+    if (videoModel != null) {
+        VideoRunPanel(
+            modifier = modifier,
+            model = model,
+            video = videoModel,
+            width = currentWidth,
+            height = currentHeight,
+            seconds = videoSeconds,
+            onSettingsChange = { w, h, duration ->
+                currentWidth = w
+                currentHeight = h
+                videoSeconds = duration
+                saveAllFields()
+            },
+            ready = hasInitialized && backendReady,
+            loading = isCheckingBackend,
+            error = errorMessage,
+            state = serviceState,
+            prompt = promptField,
+            seed = seed,
+            onSeedChange = onSeedChange,
+            onBack = { if (isRunning) showInterruptDialog = true else handleExit() },
+            onStop = { showInterruptDialog = true },
+            onGenerate = {
+                errorMessage = null
+                val intent = Intent(context, BackgroundGenerationService::class.java).apply {
+                    putExtra("video_frames", videoModel.framesForSeconds(videoSeconds))
+                    putExtra("backend_host", backendHost)
+                    putExtra("prompt", promptField.text)
+                    putExtra("steps", videoModel.steps)
+                    putExtra("cfg", 1f)
+                    putExtra("width", currentWidth)
+                    putExtra("height", currentHeight)
+                    seed.toLongOrNull()?.let { putExtra("seed", it) }
+                }
+                context.startForegroundService(intent)
+            },
+        )
+        return
     }
 
     // === Page Composable Functions ===
