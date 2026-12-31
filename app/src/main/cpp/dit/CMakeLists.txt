@@ -69,6 +69,9 @@ apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-concat-rows.patch" "
 # RMS_NORM_MUL_SILU (Wan VAE) on v73: its 2d DMA needs a plane-sized stride that the 16-bit descriptor
 # cannot hold, so every transfer took the DSP's row-by-row cpu copy. Queue one 1d descriptor per row.
 apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-rmsnorm-silu-dma.patch" "${SDCPP_DIR}/ggml")
+# DMA writes the results of many ops past the DSP's cache, but only the inputs of an op were cleaned. Lines of an
+# older tensor in the memory of the output that were still dirty could be written back later, over the result.
+apply_local_patch("${CMAKE_CURRENT_SOURCE_DIR}/ggml-hexagon-stale-cache.patch" "${SDCPP_DIR}/ggml")
 
 set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
