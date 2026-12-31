@@ -18,7 +18,9 @@
 #include <string>
 #include <vector>
 
+#include "core/file_readahead.h"
 #include "ggml-backend.h"
+#include "model_io/safetensors_packing.h"
 #include "stable-diffusion.h"
 #include "VideoWriter.h"
 
@@ -83,6 +85,9 @@ void image_to_rgb(const sd_image_t &image, size_t pixel_count, uint8_t *rgb) {
 }  // namespace
 
 struct dit_ctx {
+  // Reads the DiT file into the page cache while the text encoder runs: its weights are only loaded
+  // inside the first sampling step.
+  sd::FileReadahead readahead;
   sd_ctx_t *sd = nullptr;
   dit_model_kind kind = DIT_MODEL_Z_IMAGE;
   std::string last_error;
@@ -251,6 +256,14 @@ bool htp_auto_budget(const dit_ctx_params *params, HtpAutoBudget *out) {
   return true;
 }
 
+// Same rule as sd_fast_kernel_enabled() in stable-diffusion.cpp: the single switch wins over
+// LOCALDREAM_FAST_KERNELS, and unset means on.
+bool fast_switch_enabled(const char *name) {
+  const char *value = std::getenv(name);
+  if (!value || !value[0]) value = std::getenv("LOCALDREAM_FAST_KERNELS");
+  return !value || !value[0] || std::strcmp(value, "0") != 0;
+}
+
 // Check for a lost queue or a sticky DSP error. Only v73 reports these here.
 // Other backends (or a ggml-hexagon without the hook) read as "not lost".
 bool htp_session_lost(const std::string &dev_name) {
@@ -284,6 +297,7 @@ dit_ctx *engine_create(const dit_ctx_params *params) {
   sd_params.audio_vae_path = params->audio_vae_path;
   sd_params.llm_vision_path = params->llm_vision_path;
   sd_params.vae_path = params->vae_path;
+  sd_params.embeddings_connectors_path = params->connectors_path;
   sd_params.n_threads = params->n_threads > 0 ? params->n_threads : 4;
   sd_params.flash_attn = params->flash_attn;
   sd_params.diffusion_flash_attn = params->flash_attn;
@@ -327,6 +341,11 @@ dit_ctx *engine_create(const dit_ctx_params *params) {
     g_create_error = "new_sd_ctx failed";
     delete ctx;
     return nullptr;
+  }
+  if (params->kind == DIT_MODEL_ANIMA && fast_switch_enabled("LOCALDREAM_FAST_LOAD")) {
+    std::error_code ec;
+    const auto bytes = std::filesystem::file_size(params->diffusion_model_path, ec);
+    if (!ec) ctx->readahead.request({{params->diffusion_model_path, 0, bytes}});
   }
   return ctx;
 }
@@ -580,6 +599,19 @@ void engine_set_preview_interval(dit_ctx *ctx, int interval) {
   if (ctx) ctx->preview_interval = interval;
 }
 
+int engine_pack_weights(const char *input, const char *output, int n_threads,
+                        dit_pack_progress_cb progress, void *user_data) {
+  std::string error;
+  const auto report = [&](uint64_t done, uint64_t total) {
+    return progress == nullptr || progress(done, total, user_data);
+  };
+  if (sd::pack_safetensors_file(input, output, n_threads, report, error))
+    return 1;
+  if (error.empty()) return 0;
+  g_create_error = error;
+  return -1;
+}
+
 const dit_engine_api g_api = {
     DIT_ENGINE_ABI_VERSION,
     engine_create,
@@ -589,6 +621,7 @@ const dit_engine_api g_api = {
     engine_last_error,
     engine_set_log_callback,
     engine_set_preview_interval,
+    engine_pack_weights,
 };
 
 }  // namespace

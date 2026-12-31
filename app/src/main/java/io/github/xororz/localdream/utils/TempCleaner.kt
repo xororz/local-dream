@@ -24,7 +24,8 @@ import kotlinx.coroutines.withContext
  *                             model: stray files, or half-extracted dirs with no
  *                             completion marker (e.g. a custom-model extraction
  *                             killed before it finished). Built-in models,
- *                             upscalers and finished custom models are kept.
+ *                             upscalers and finished custom models are kept;
+ *                             a retired built-in only if it is complete.
  *
  * The download scratch dir and the models sweep are skipped while a
  * download/extract is in flight so cleaning can't pull the rug out from under
@@ -98,12 +99,15 @@ object TempCleaner {
     // A models/ entry worth keeping. Conservative: anything that even looks
     // like a model, an upscaler or a built-in is preserved; only clearly
     // orphaned entries fall through to deletion.
-    internal fun isRecognizedModelEntry(entry: File): Boolean {
+    internal fun isRecognizedModelEntry(
+        entry: File,
+        isRetired: (String) -> Boolean = ModelRepository::isRetiredModelId,
+    ): Boolean {
         // Stray files directly under models/ are never models.
         if (!entry.isDirectory) return false
         val name = entry.name
         // Built-in models (managed from the model list, downloaded or not).
-        if (ModelRepository.isReservedModelId(name)) return true
+        if (ModelRepository.isReservedModelId(name) && !isRetired(name)) return true
         // Upscalers share the models dir; never touch them.
         if (name.startsWith("upscaler") || File(entry, "upscaler.bin").exists()) return true
         // Custom models are only listed once one of these markers is written,

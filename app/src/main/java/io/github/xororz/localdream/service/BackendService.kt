@@ -38,6 +38,15 @@ class BackendService : Service() {
     @Volatile
     private var stopping = false
 
+    // The process that packs a model's weights before the backend starts, and its model. Set on the backend
+    // thread, which waits for it; commands that arrive meanwhile are looked at on the main thread.
+    @Volatile
+    private var packing: Pair<String, Process>? = null
+
+    // Whether the last command wanted a backend.
+    @Volatile
+    private var startRequested = false
+
     // Desired-state reconciliation. `desired` is the config the screen wants
     // running (null = nothing); `serving` is what the live process was actually
     // started for. Both are touched only on the single backend thread via
@@ -94,7 +103,8 @@ class BackendService : Service() {
         // --type values served by the downloadable DiT engine.
         fun isDitBackend(backendType: String): Boolean = backendType == "zimage" ||
             backendType == "klein" || backendType == "qwen21" || backendType == "krea2turbo" ||
-            backendType == "animadit" || VideoModel.fromKind(backendType) != null
+            backendType == "animadit" || backendType == "minimaxh3" ||
+            VideoModel.fromKind(backendType) != null
 
         // One reused dir, stamped with the SDK it holds. Per-file copying only
         // refreshes libs whose size changed, so an SDK bump would otherwise
@@ -127,6 +137,9 @@ class BackendService : Service() {
             // host mode's /status so a controller only declares Ready once the
             // backend matches its full config, not just the model id.
             val _servingResolution = MutableStateFlow<Pair<Int, Int>?>(null)
+
+            // How far the weights of the model that is being started are packed, null if they are not.
+            val _packingPercent = MutableStateFlow<Int?>(null)
         }
 
         val backendState: StateFlow<BackendState> = StateHolder._backendState
@@ -134,6 +147,8 @@ class BackendService : Service() {
         val servingModelId: StateFlow<String?> = StateHolder._servingModelId
 
         val servingResolution: StateFlow<Pair<Int, Int>?> = StateHolder._servingResolution
+
+        val packingPercent: StateFlow<Int?> = StateHolder._packingPercent
 
         private fun updateState(state: BackendState) {
             StateHolder._backendState.value = state
@@ -199,7 +214,10 @@ class BackendService : Service() {
         // actual process to it via reconcile(). This keeps every start/stop
         // ordered and race-free regardless of how fast the screen comes and goes.
         when (intent?.action) {
-            ACTION_STOP -> serviceScope.launch { requestStop(startId) }
+            ACTION_STOP -> {
+                startRequested = false
+                serviceScope.launch { requestStop(startId) }
+            }
 
             // Foreground promotion only; no backend change.
             ACTION_STANDBY -> {}
@@ -207,6 +225,9 @@ class BackendService : Service() {
             else -> {
                 val forceRestart = intent?.action == ACTION_RESTART
                 val config = parseConfig(intent)
+                startRequested = true
+                // Another model does not have to wait for it.
+                if (packing?.first != config?.modelId) cancelPacking()
                 serviceScope.launch { requestStart(config, forceRestart) }
             }
         }
@@ -309,6 +330,11 @@ class BackendService : Service() {
             updateState(BackendState.Error(getString(R.string.model_storage_moving_blocked), want.modelId))
             return
         }
+        if (!packWeights(want)) {
+            // What was asked for meanwhile comes next.
+            if (backendState.value is BackendState.Starting) updateState(BackendState.Idle)
+            return
+        }
         if (startBackend(want)) {
             serving = want
             updateServing(want)
@@ -319,6 +345,82 @@ class BackendService : Service() {
             updateState(BackendState.Error("Backend start failed", want.modelId))
         }
     }
+
+    // The DiT of MiniMax H3 Image does not fit on the NPU, so most of it is read again in every step. Make its file
+    // smaller once, which loses nothing: that saves about a fifth of the reading. Without the room for the second
+    // file, or if it does not work, the model runs with the file as it is. False if the backend is not wanted any more.
+    private fun packWeights(config: BackendConfig): Boolean {
+        // A controller would only see that the start takes too long.
+        if (config.backendType != "minimaxh3" || RemoteHostService.isRunning.value) return true
+        val modelDir = File(Model.getModelsDir(this), config.modelId)
+        val file = File(modelDir, DitEngine.CONVROT_DIT)
+        val output = File(file.path + DitEngine.PACKING_SUFFIX)
+        if (output.delete()) Log.i(TAG, "Removed ${output.name} of an earlier attempt")
+        if (!usesConvRot(modelDir) || !DitEngine.shouldPack(file)) return true
+        if (modelDir.usableSpace < file.length()) {
+            Log.w(TAG, "Weights not packed: ${modelDir.usableSpace shr 20} MiB free, ${file.length() shr 20} MiB needed")
+            return true
+        }
+        val before = file.length()
+        var cancelled = false
+        var process: Process? = null
+        try {
+            StateHolder._packingPercent.value = 0
+            val nativeDir = applicationInfo.nativeLibraryDir
+            process = ProcessBuilder(
+                File(nativeDir, EXECUTABLE_NAME).absolutePath,
+                "--pack_weights",
+                file.absolutePath,
+                "--lib_dir",
+                DitEngine.dir(this).absolutePath,
+            ).apply {
+                directory(File(nativeDir))
+                redirectErrorStream(true)
+                environment()["LD_LIBRARY_PATH"] = "${runtimeDir.absolutePath}:/system/lib64:/vendor/lib64"
+            }.start()
+            packing = config.modelId to process
+            process.inputStream.bufferedReader().forEachLine { line ->
+                val percent = line.substringAfter("packing ", "").toIntOrNull()
+                if (percent == null) {
+                    Log.i(TAG, "Packing: $line")
+                } else {
+                    StateHolder._packingPercent.value = percent
+                    if (percent % 5 == 0) notifyProgress(getString(R.string.packing_model, percent))
+                }
+            }
+            val exitCode = process.waitFor()
+            cancelled = packing == null
+            if (DitEngine.isPacked(file)) {
+                Log.i(TAG, "Weights packed: ${before shr 20} -> ${file.length() shr 20} MiB")
+            } else if (!cancelled) {
+                Log.e(TAG, "Weights not packed, exit code $exitCode")
+                // Do not try it in every start. If the system stopped it, the next one may work.
+                if (exitCode < 128) File(file.path + DitEngine.NOT_PACKED_SUFFIX).createNewFile()
+            }
+        } catch (e: IOException) {
+            // Also what reading the output of a process ends with that was stopped.
+            cancelled = process != null && packing == null
+            if (cancelled) Log.i(TAG, "Packing the weights was stopped") else Log.e(TAG, "Packing the weights failed", e)
+        } finally {
+            process?.destroy()
+            packing = null
+            output.delete()
+            StateHolder._packingPercent.value = null
+            notifyProgress(getString(R.string.backend_notify))
+        }
+        return !cancelled && startRequested
+    }
+
+    private fun cancelPacking() {
+        packing?.let { (_, process) ->
+            packing = null
+            process.destroy()
+        }
+    }
+
+    // ConvRot weights are there and this device runs them.
+    private fun usesConvRot(modelDir: File): Boolean = DitEngine.usesConvRotWeights() &&
+        File(modelDir, DitEngine.CONVROT_DIT).isFile
 
     override fun onTimeout(startId: Int) {
         super.onTimeout(startId)
@@ -333,6 +435,7 @@ class BackendService : Service() {
     private fun handleTimeout(fgsType: Int) {
         Log.e(TAG, "Foreground service timeout (fgsType=$fgsType)")
         updateState(BackendState.Error("Service timeout", servingModelId.value))
+        cancelPacking()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
         serviceScope.launch {
@@ -375,6 +478,11 @@ class BackendService : Service() {
             .setContentIntent(pendingIntent)
             .setOngoing(true)
             .build()
+    }
+
+    private fun notifyProgress(text: String) {
+        val notificationManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        notificationManager.notify(NOTIFICATION_ID, createNotification(text))
     }
 
     private fun prepareRuntimeDir() {
@@ -539,7 +647,7 @@ class BackendService : Service() {
                     return false
                 }
                 command += listOf("--lib_dir", ditEngineDir.absolutePath)
-                if (DitEngine.usesConvRotWeights() && File(modelsDir, DitEngine.CONVROT_DIT).isFile) {
+                if (usesConvRot(modelsDir)) {
                     command += "--dit_convrot"
                     // ConvRot keeps the DiT resident (te=disk). The low-memory
                     // toggle switches to all=disk so each stage is freed after use.
@@ -736,6 +844,7 @@ class BackendService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        cancelPacking()
         // The scope is never cancelled, so this job still runs after
         // onDestroy returns; closing the dispatcher afterwards lets its
         // thread wind down once the backend process has exited.

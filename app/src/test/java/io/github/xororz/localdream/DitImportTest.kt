@@ -51,6 +51,15 @@ class DitImportTest {
     }
 
     @Test
+    fun cleanupTakesOnlyIncompleteRetiredModels() {
+        val dir = tmp.newFolder("anima_turbo_v1_2")
+        assertTrue(TempCleaner.isRecognizedModelEntry(dir) { false })
+        assertFalse(TempCleaner.isRecognizedModelEntry(dir) { true })
+        File(dir, "ANIMA_DIT").createNewFile()
+        assertTrue(TempCleaner.isRecognizedModelEntry(dir) { true })
+    }
+
+    @Test
     fun kleinVariantsOnlyShareTheVae() {
         val kind = DIT_IMPORT_KINDS.single { it.ditKind == "klein" }
         val dir = tmp.newFolder("flux2_klein_4b")

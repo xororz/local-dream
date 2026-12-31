@@ -92,12 +92,13 @@ internal suspend fun tokenizePromptRequest(
 internal suspend fun checkBackendHealth(
     backendState: StateFlow<BackendService.BackendState>,
     servingModelId: StateFlow<String?>,
+    packingPercent: StateFlow<Int?>,
     expectedModelId: String,
     onHealthy: () -> Unit,
     onUnhealthy: () -> Unit,
 ) = withContext(Dispatchers.IO) {
     try {
-        val startTime = System.currentTimeMillis()
+        var startTime = System.currentTimeMillis()
         val timeoutDuration = 60000
         // Poll fast while the backend is likely just starting, then back off:
         // model loading takes seconds to minutes, so hammering every 100 ms
@@ -127,6 +128,9 @@ internal suspend fun checkBackendHealth(
                 }
             } else {
                 ownErrorStreak = 0
+                if (packingPercent.value != null) {
+                    startTime = System.currentTimeMillis() // the start is still to come
+                }
 
                 if (System.currentTimeMillis() - startTime > timeoutDuration) {
                     withContext(Dispatchers.Main) {

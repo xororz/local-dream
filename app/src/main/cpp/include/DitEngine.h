@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define DIT_ENGINE_ABI_VERSION 7
+#define DIT_ENGINE_ABI_VERSION 8
 
 // Name of the single symbol the core resolves after dlopen.
 #define DIT_ENGINE_ENTRY_SYMBOL "dit_engine_get_api"
@@ -38,6 +38,7 @@ typedef enum {
   DIT_MODEL_ANIMA = 5,
   DIT_MODEL_FASTWAN = 6,
   DIT_MODEL_FASTH3 = 7,
+  DIT_MODEL_MINIMAX_H3_IMAGE = 8,
 } dit_model_kind;
 
 typedef struct {
@@ -49,6 +50,9 @@ typedef struct {
   const char *llm_vision_path;
   const char *vae_path;
   const char *audio_vae_path;
+  // Layers between the text encoder and the DiT, for models that have them in
+  // a file of their own (MiniMax H3 Image). NULL otherwise.
+  const char *connectors_path;
   // ggml device spec, e.g. "HTP0" for the Hexagon NPU or "CPU".
   const char *backend;
   // Where to keep model parameters, e.g. "te=disk" to stream the text encoder
@@ -112,6 +116,11 @@ typedef void (*dit_preview_cb)(int step, const uint8_t *rgb, int width,
 
 typedef void (*dit_log_cb)(int level, const char *text, void *user_data);
 
+// Bytes of the input file that are done, and all of them. Returning false
+// stops the work.
+typedef bool (*dit_pack_progress_cb)(uint64_t done, uint64_t total,
+                                     void *user_data);
+
 typedef struct {
   int abi_version;
 
@@ -136,6 +145,15 @@ typedef struct {
 
   // Preview cadence: 0 disables previews entirely.
   void (*set_preview_interval)(dit_ctx *ctx, int interval);
+
+  // Writes `input`, a DiT file with ConvRot INT4 weights, to `output` with
+  // these weights packed without loss. The file gets about a fifth smaller: a
+  // DiT that does not fit on the NPU is read again in every step, and then this
+  // much less has to be read. create() takes such a file like any other.
+  // Returns 1 if `output` was written, 0 if there is nothing (left) to pack and
+  // -1 on failure, with the reason in last_error(NULL).
+  int (*pack_weights)(const char *input, const char *output, int n_threads,
+                      dit_pack_progress_cb progress, void *user_data);
 } dit_engine_api;
 
 // The engine's only exported symbol. Returns NULL when the engine cannot serve

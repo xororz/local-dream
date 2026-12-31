@@ -238,12 +238,14 @@
 
     <!-- Error Messages -->
     <string name="error_download_failed">Download failed: %s</string>
+    <string name="error_model_access">No access to this model (%s). Ask for access on its Hugging Face page and enter your access token. The download source has to be huggingface.co.</string>
     <string name="error_request_failed">Request failed: %s</string>
     <string name="unknown_error">unknown error</string>
 
     <!-- Info Messages -->
     <string name="image_saved">Image saved to gallery</string>
     <string name="loading_model">Loading model…</string>
+    <string name="packing_model">Making the model file smaller, only once: %1$d%%</string>
 
     <!-- File Manager -->
     <string name="file_manager">File Manager</string>
@@ -452,9 +454,18 @@
     <string name="qwen_image_2_1_description">FP8 DiT with Qwen3-VL-8B, 20 steps.</string>
     <string name="qwen_image_2_1_turbo_description">FP8 DiT with Qwen3-VL-8B, 8 steps.</string>
     <string name="krea_2_turbo_description">12B DiT, 8 steps.</string>
+    <string name="minimax_h3_image_description">Experimental. 20B INT4 DiT with Qwen3-VL-8B, 6 steps (4 are faster, with a little less detail). Needs 0.4GB more after the first start. Not for use in the EU, the UK, South Korea or the USA.</string>
+    <string name="minimax_h3_image_gptq_description">Experimental. Sharper and cleaner pictures than MiniMax H3 Image: INT4 weights quantized again with GPTQ. 6 steps (4 are faster, with a little less detail). The download needs approval on Hugging Face. Not for use in the EU, the UK, South Korea or the USA.</string>
+    <string name="minimax_h3_image_license_notice">Support for this model is experimental. It is under the MiniMax-H3-Image Community License, which does not cover the European Union, the United Kingdom, South Korea and the United States.</string>
+    <string name="minimax_h3_image_license_consent">I will not use this model or images made with it in the EU, the UK, South Korea or the USA, and I will follow the use restrictions in Section V and Exhibit A of the license.</string>
+    <string name="read_license">Read the full license</string>
+    <string name="model_access_hint">This model needs approval. Ask for access on its Hugging Face page, wait for the approval, then enter an access token of the same account (type Read). The download only works with huggingface.co as the source.</string>
+    <string name="model_access_request">Ask for access on Hugging Face</string>
+    <string name="huggingface_token">Hugging Face access token</string>
+    <string name="huggingface_token_hint">Only needed for models with approval. Sent to huggingface.co only.</string>
     <string name="anima_turbo_description">2B anime DiT with Qwen3 0.6B, 8 steps. Non-commercial license.</string>
-    <string name="anima_turbo_gptaq_description">Higher quality. INT4 (GPTAQ) 2B anime DiT with Qwen3 0.6B, 8 steps. Non-commercial license.</string>
-    <string name="anima_turbo_gptq_description">Stable. INT4 (GPTQ) 2B anime DiT with Qwen3 0.6B, 8 steps. Non-commercial license.</string>
+    <string name="anima_turbo_gptaq_description">INT4 (GPTAQ) 2B anime DiT with Qwen3 0.6B, 8 steps. Non-commercial license.</string>
+    <string name="anima_turbo_gptq_description">No longer offered, replaced by the GPTAQ version. Delete it to free 2.1 GB.</string>
     <string name="add_custom_dit_model">Add DiT Model</string>
     <string name="custom_dit_model_hint">Select the DiT weights (.safetensors or .gguf) and matching files. The app can reuse compatible files from installed models. For Klein, select the text encoder and tokenizer yourself.</string>
     <string name="custom_dit_invalid_name">Choose a valid model name without path separators.</string>

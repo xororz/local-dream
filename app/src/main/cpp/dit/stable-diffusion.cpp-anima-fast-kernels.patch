@@ -1,0 +1,138 @@
+diff --git a/src/model/common/ggml_block.hpp b/src/model/common/ggml_block.hpp
+index 3715d6a..9af2770 100644
+--- a/src/model/common/ggml_block.hpp
++++ b/src/model/common/ggml_block.hpp
+@@ -1016,7 +1016,7 @@ public:
+     }
+ 
+     // as try_forward_rope(), for the rotate-half layout; theta: [2, 2, head_dim/2, L]
+-    ggml_tensor* try_forward_rope_half(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* theta, ggml_type type) {
++    ggml_tensor* try_forward_rope_half(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* theta, ggml_type type, bool fast) {
+         if (ctx->backend == nullptr) {
+             return nullptr;
+         }
+@@ -1025,6 +1025,7 @@ public:
+             w = ctx->weight_adapter->patch_weight(ctx->ggml_ctx, ctx->backend, w, prefix + "weight");
+         }
+         ggml_tensor* out = ggml_qknorm_rope_ext(ctx->ggml_ctx, x, w, theta, eps, true, type);
++        ggml_qknorm_rope_set_fast(out, fast);
+         return ggml_backend_supports_op(ctx->backend, out) ? out : nullptr;
+     }
+ };
+diff --git a/src/model/diffusion/anima.hpp b/src/model/diffusion/anima.hpp
+index a2bfcbd..1f29cdb 100644
+--- a/src/model/diffusion/anima.hpp
++++ b/src/model/diffusion/anima.hpp
+@@ -4,7 +4,9 @@
+ #include <algorithm>
+ #include <cinttypes>
+ #include <cmath>
++#include <cstdlib>
+ #include <memory>
++#include <string>
+ #include <utility>
+ #include <vector>
+ 
+@@ -57,11 +59,41 @@ namespace Anima {
+         }
+     };
+ 
++    // Switches for the fused / rewritten kernels. LOCALDREAM_FAST_KERNELS=0 turns all of them off;
++    // the variable of a single one (0 or 1) wins over it. Off means the previous ops or kernel.
++    __STATIC_INLINE__ bool fast_kernel_enabled(const char* name) {
++        const char* value = std::getenv(name);
++        if (value == nullptr || value[0] == '\0') {
++            value = std::getenv("LOCALDREAM_FAST_KERNELS");
++        }
++        return value == nullptr || value[0] == '\0' || std::string(value) != "0";
++    }
++
++    struct FastKernels {
++        bool rope     = fast_kernel_enabled("LOCALDREAM_FAST_ROPE");      // QK norm + RoPE in one op
++        bool modulate = fast_kernel_enabled("LOCALDREAM_FAST_MODULATE");  // LayerNorm + modulate, gates
++        bool qknorm   = fast_kernel_enabled("LOCALDREAM_FAST_QKNORM");    // DMA kernel for the op of rope
++        bool gelu     = fast_kernel_enabled("LOCALDREAM_FAST_GELU");      // GELU in the ConvRot matmul
++    };
++
++    // Read once per process: the app restarts the backend when a setting changes.
++    __STATIC_INLINE__ const FastKernels& fast_kernels() {
++        static const FastKernels kernels = [] {
++            FastKernels k;
++            LOG_INFO("anima fast kernels: rope=%d modulate=%d qknorm=%d gelu=%d", k.rope, k.modulate, k.qknorm, k.gelu);
++            return k;
++        }();
++        return kernels;
++    }
++
+     __STATIC_INLINE__ ggml_tensor* gated_residual(GGMLRunnerContext* ctx,
+                                                   ggml_tensor* base,
+                                                   ggml_tensor* x,
+                                                   ggml_tensor* gate) {
+         gate = ggml_reshape_3d(ctx->ggml_ctx, gate, gate->ne[0], 1, gate->ne[1]);  // [N, 1, C]
++        if (!fast_kernels().modulate) {
++            return ggml_add(ctx->ggml_ctx, base, ggml_mul(ctx->ggml_ctx, x, gate));
++        }
+         return Flux::gated_residual(ctx, base, x, gate);
+     }
+ 
+@@ -73,7 +105,7 @@ namespace Anima {
+                                                  ggml_tensor* shift,
+                                                  ggml_tensor* scale,
+                                                  float eps) {
+-        if (ctx->backend != nullptr && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
++        if (fast_kernels().modulate && ctx->backend != nullptr && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
+             scale->type == GGML_TYPE_F32 && shift->type == GGML_TYPE_F32 &&
+             scale->ne[0] == x->ne[0] && shift->ne[0] == x->ne[0]) {
+             auto s   = ggml_reshape_3d(ctx->ggml_ctx, scale, scale->ne[0], 1, scale->ne[1]);  // [N, 1, C]
+@@ -253,9 +285,11 @@ namespace Anima {
+             ggml_tensor* k_fused = nullptr;
+             if (raw_pe) {
+                 // k goes to flash attention as f16, so have the op write it that way
+-                q_fused = q_norm->try_forward_rope_half(ctx, q4, pe_q != nullptr ? pe_q : pe_k, GGML_TYPE_F32);
++                q_fused = q_norm->try_forward_rope_half(ctx, q4, pe_q != nullptr ? pe_q : pe_k, GGML_TYPE_F32,
++                                                        fast_kernels().qknorm);
+                 k_fused = k_norm->try_forward_rope_half(ctx, k4, pe_k != nullptr ? pe_k : pe_q,
+-                                                        ctx->flash_attn_enabled ? GGML_TYPE_F16 : GGML_TYPE_F32);
++                                                        ctx->flash_attn_enabled ? GGML_TYPE_F16 : GGML_TYPE_F32,
++                                                        fast_kernels().qknorm);
+             }
+ 
+             if (q_fused == nullptr || k_fused == nullptr) {
+@@ -306,6 +340,19 @@ namespace Anima {
+         }
+     };
+ 
++    // GELU of a linear layer's output that nothing else reads. Goes into the ConvRot matmul when x is
++    // the direct result of one and the backend can do it, otherwise it is an op of its own.
++    __STATIC_INLINE__ ggml_tensor* linear_gelu(GGMLRunnerContext* ctx, ggml_tensor* x) {
++        if (fast_kernels().gelu && ctx->backend != nullptr && x->op == GGML_OP_MUL_MAT_CONVROT) {
++            ggml_mul_mat_convrot_set_gelu(x, true);
++            if (ggml_backend_supports_op(ctx->backend, x)) {
++                return x;
++            }
++            ggml_mul_mat_convrot_set_gelu(x, false);
++        }
++        return ggml_ext_gelu(ctx->ggml_ctx, x, true);
++    }
++
+     struct AnimaMLP : public GGMLBlock {
+     public:
+         AnimaMLP(int64_t dim, int64_t hidden_dim) {
+@@ -318,7 +365,7 @@ namespace Anima {
+             auto layer2 = std::dynamic_pointer_cast<Linear>(blocks["layer2"]);
+ 
+             x = layer1->forward(ctx, x);
+-            x = ggml_ext_gelu(ctx->ggml_ctx, x, true);
++            x = linear_gelu(ctx, x);
+             x = layer2->forward(ctx, x);
+             return x;
+         }
+@@ -684,7 +731,7 @@ namespace Anima {
+         // Probe with the image-token shapes; MultiheadAttention still falls back by itself.
+         bool supports_fused_rope(int64_t head_dim) {
+             auto runner_ctx = get_context();
+-            if (runner_ctx.backend == nullptr) {
++            if (!fast_kernels().rope || runner_ctx.backend == nullptr) {
+                 return false;
+             }
+             ggml_tensor* x     = ggml_new_tensor_4d(runner_ctx.ggml_ctx, GGML_TYPE_F32, head_dim, 1, 1, 1);

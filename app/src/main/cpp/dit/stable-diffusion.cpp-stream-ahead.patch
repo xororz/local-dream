@@ -1,0 +1,3433 @@
+diff --git a/src/core/compute_workspace.cpp b/src/core/compute_workspace.cpp
+index a40e2db..b641756 100644
+--- a/src/core/compute_workspace.cpp
++++ b/src/core/compute_workspace.cpp
+@@ -70,11 +70,14 @@ namespace sd {
+         if (measurement.buffers.empty()) {
+             return false;
+         }
+-        const bool grows = std::any_of(measurement.buffers.begin(), measurement.buffers.end(),
+-                                       [&](const BackendBufferSize& size) { return size.bytes > bytes(size.backend); });
++        // The buffer can be smaller than measured: outputs may live in a buffer of their own.
++        const bool grows = std::any_of(measurement.buffers.begin(), measurement.buffers.end(), [&](const BackendBufferSize& size) {
++            return size.bytes > std::max(bytes(size.backend), size.backend == backend_ ? measured_bytes_ : 0);
++        });
+         if (measurement.scheduler != (scheduler_ != nullptr) || grows) {
+             release();
+         }
++        requested_bytes_ = measurement.scheduler ? 0 : measurement.buffers.front().bytes;
+         return true;
+     }
+ 
+@@ -128,7 +131,8 @@ namespace sd {
+                 return false;
+             }
+         }
+-        active_ = true;
++        measured_bytes_ = std::max(measured_bytes_, requested_bytes_);
++        active_         = true;
+         return true;
+     }
+ 
+@@ -244,6 +248,7 @@ namespace sd {
+         ggml_backend_sched_free(scheduler_);
+         scheduler_          = nullptr;
+         scheduler_capacity_ = 0;
++        measured_bytes_     = 0;
+         reservation_.clear();
+         return true;
+     }
+diff --git a/src/core/compute_workspace.h b/src/core/compute_workspace.h
+index 7e73c23..73c80e3 100644
+--- a/src/core/compute_workspace.h
++++ b/src/core/compute_workspace.h
+@@ -21,7 +21,9 @@ namespace sd {
+         ggml_backend_sched_t scheduler_ = nullptr;
+         size_t scheduler_capacity_      = 0;
+         std::vector<uint64_t> reservation_;
+-        bool active_         = false;
++        size_t measured_bytes_  = 0;  // largest measurement the current buffer was found to be enough for
++        size_t requested_bytes_ = 0;
++        bool active_            = false;
+         size_t reservations_ = 0;
+ 
+         ggml_backend_sched_t make_scheduler(size_t graph_size);
+diff --git a/src/core/file_readahead.h b/src/core/file_readahead.h
+index 7ca925e..5b4687e 100644
+--- a/src/core/file_readahead.h
++++ b/src/core/file_readahead.h
+@@ -6,6 +6,7 @@
+ #include <cstdint>
+ #include <deque>
+ #include <mutex>
++#include <set>
+ #include <string>
+ #include <thread>
+ #include <utility>
+@@ -40,17 +41,24 @@ namespace sd {
+             }
+         }
+ 
+-        // Replaces what is still waiting.
++        // Replaces what is still waiting. What the last request read already is not read again.
+         void request(const std::vector<FileRange>& ranges) {
+ #ifndef _WIN32
+             {
+                 std::lock_guard<std::mutex> lock(mutex_);
+                 queue_.clear();
++                std::set<std::pair<std::string, uint64_t>> read;
+                 for (const auto& range : ranges) {
+                     for (uint64_t done = 0; done < range.size; done += CHUNK) {
+-                        queue_.push_back({range.path, range.offset + done, std::min<uint64_t>(CHUNK, range.size - done)});
++                        const std::pair<std::string, uint64_t> key(range.path, range.offset + done);
++                        if (read_.count(key) != 0) {
++                            read.insert(key);
++                        } else {
++                            queue_.push_back({range.path, range.offset + done, std::min<uint64_t>(CHUNK, range.size - done)});
++                        }
+                     }
+                 }
++                read_ = std::move(read);
+                 while (!queue_.empty() && threads_.size() < THREADS) {
+                     threads_.emplace_back([this] { run(); });
+                 }
+@@ -64,6 +72,7 @@ namespace sd {
+         void clear() {
+             std::lock_guard<std::mutex> lock(mutex_);
+             queue_.clear();
++            read_.clear();
+         }
+ 
+     private:
+@@ -73,6 +82,7 @@ namespace sd {
+         std::mutex mutex_;
+         std::condition_variable cv_;
+         std::deque<FileRange> queue_;
++        std::set<std::pair<std::string, uint64_t>> read_;  // chunks taken from the queue: path, offset
+         std::vector<std::thread> threads_;
+         bool stop_ = false;
+ 
+@@ -91,6 +101,7 @@ namespace sd {
+                     }
+                     range = std::move(queue_.front());
+                     queue_.pop_front();
++                    read_.emplace(range.path, range.offset);
+                 }
+                 if (fd < 0 || path != range.path) {
+                     if (fd >= 0) {
+diff --git a/src/core/ggml_extend.cpp b/src/core/ggml_extend.cpp
+index 470bb0d..cf877c7 100644
+--- a/src/core/ggml_extend.cpp
++++ b/src/core/ggml_extend.cpp
+@@ -4,6 +4,7 @@
+ #include <utility>
+ 
+ #include "core/ggml_extend_backend.h"
++#include "core/util.h"
+ 
+ ggml_tensor* ggml_ext_mul_n_mode(ggml_context* ctx, ggml_tensor* a, ggml_tensor* b, int mode) {
+     // reshape A
+@@ -246,6 +247,14 @@ ggml_tensor* ggml_ext_linear_i8_tensorwise(ggml_context* ctx,
+     GGML_ABORT("I8 tensorwise matmul is not available in this ggml revision");
+ }
+ 
++bool ggml_ext_convrot_ignores_scale(const ggml_tensor* w, float scale) {
++    // The factor keeps f16 matmuls in range. This one takes f32 and quantizes every row with a scale of
++    // its own, so a power of two in front cancels out exactly behind it.
++    int exponent = 0;
++    return scale == 1.f || ((w->flags & GGML_TENSOR_FLAG_W4_CONVROT) && std::frexp(scale, &exponent) == 0.5f &&
++                            sd_fast_kernel_enabled("LOCALDREAM_FAST_ATTN"));
++}
++
+ ggml_tensor* ggml_ext_linear_convrot(ggml_context* ctx,
+                                      ggml_tensor* x,
+                                      ggml_tensor* w,
+@@ -254,6 +263,9 @@ ggml_tensor* ggml_ext_linear_convrot(ggml_context* ctx,
+                                      int group,
+                                      float scale,
+                                      ggml_tensor* tail) {
++    if (ggml_ext_convrot_ignores_scale(w, scale)) {
++        scale = 1.f;
++    }
+     if (scale != 1.f) {
+         x = ggml_ext_scale(ctx, x, scale);
+         if (tail) {
+diff --git a/src/core/ggml_extend.h b/src/core/ggml_extend.h
+index fb591bc..7c9b9fc 100644
+--- a/src/core/ggml_extend.h
++++ b/src/core/ggml_extend.h
+@@ -80,6 +80,9 @@ ggml_tensor* ggml_ext_linear_i8_tensorwise(ggml_context* ctx,
+                                            int convrot_group_size,
+                                            float scale = 1.f);
+ 
++// Whether ggml_ext_linear_convrot() gives the same result without this scale
++bool ggml_ext_convrot_ignores_scale(const ggml_tensor* w, float scale);
++
+ ggml_tensor* ggml_ext_linear_convrot(ggml_context* ctx,
+                                      ggml_tensor* x,
+                                      ggml_tensor* w,
+diff --git a/src/core/ggml_graph_cut.cpp b/src/core/ggml_graph_cut.cpp
+index 3031b7e..103372f 100644
+--- a/src/core/ggml_graph_cut.cpp
++++ b/src/core/ggml_graph_cut.cpp
+@@ -944,7 +944,8 @@ namespace sd::ggml_graph_cut {
+                       ggml_cgraph* gf,
+                       PlanCache* cache,
+                       const std::unordered_set<const ggml_tensor*>& params_tensor_set,
+-                      const char* log_desc) {
++                      const char* log_desc,
++                      const std::function<void()>& before_build) {
+         GGML_ASSERT(backend != nullptr);
+         GGML_ASSERT(gf != nullptr);
+         GGML_ASSERT(cache != nullptr);
+@@ -958,6 +959,9 @@ namespace sd::ggml_graph_cut {
+             }
+         }
+ 
++        if (before_build) {
++            before_build();
++        }
+         int64_t t_plan_begin = ggml_time_ms();
+         plans.push_front(build_plan(backend, gf, params_tensor_set, log_desc));
+         if (plans.size() > PlanCache::MAX_PLANS) {
+diff --git a/src/core/ggml_graph_cut.h b/src/core/ggml_graph_cut.h
+index c93f368..e9c2757 100644
+--- a/src/core/ggml_graph_cut.h
++++ b/src/core/ggml_graph_cut.h
+@@ -3,6 +3,7 @@
+ 
+ #include <array>
+ #include <cstdint>
++#include <functional>
+ #include <list>
+ #include <string>
+ #include <unordered_map>
+@@ -94,11 +95,14 @@ namespace sd::ggml_graph_cut {
+                     ggml_cgraph* gf,
+                     const std::unordered_set<const ggml_tensor*>& params_tensor_set,
+                     const char* log_desc);
++    // `before_build` runs when there is no plan for this graph yet. Making one sets the data pointers of the
++    // weights for a moment, so nothing may be loading them then.
+     Plan resolve_plan(ggml_backend_t backend,
+                       ggml_cgraph* gf,
+                       PlanCache* cache,
+                       const std::unordered_set<const ggml_tensor*>& params_tensor_set,
+-                      const char* log_desc);
++                      const char* log_desc,
++                      const std::function<void()>& before_build = nullptr);
+ 
+ }  // namespace sd::ggml_graph_cut
+ 
+diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
+index f2ba1d3..c371369 100644
+--- a/src/core/ggml_runner.cpp
++++ b/src/core/ggml_runner.cpp
+@@ -32,17 +32,20 @@ size_t htp_compute_limit_bytes() {
+     return static_cast<size_t>(limit) * 1024 * 1024;
+ }
+ 
+-// Name the work for GGML_HEXAGON_PROFILE=4, which prints the totals of the previous name when it
+-// changes. The backend is idle here: every execute_segment() ends with a synchronize.
+-void label_hexagon_profile(ggml_backend_t backend, const std::string& label) {
++void* hexagon_backend_proc(ggml_backend_t backend, const char* proc) {
+     ggml_backend_dev_t device = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
+     const char* name          = device != nullptr ? ggml_backend_dev_name(device) : nullptr;
+     if (name == nullptr || std::strncmp(name, "HTP", 3) != 0) {
+-        return;
++        return nullptr;
+     }
++    return ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(device), proc);
++}
++
++// Name the work for GGML_HEXAGON_PROFILE=4, which prints the totals of the previous name when it
++// changes. The backend is idle here: every execute_segment() ends with a synchronize.
++void label_hexagon_profile(ggml_backend_t backend, const std::string& label) {
+     using label_fn = void (*)(const char*);
+-    auto set_label = reinterpret_cast<label_fn>(ggml_backend_reg_get_proc_address(
+-        ggml_backend_dev_backend_reg(device), "ggml_backend_hexagon_profile_label"));
++    auto set_label = reinterpret_cast<label_fn>(hexagon_backend_proc(backend, "ggml_backend_hexagon_profile_label"));
+     if (set_label != nullptr) {
+         set_label(label.c_str());
+     }
+@@ -384,7 +387,12 @@ bool GGMLRunner::resolve_graph_cut_plan(ggml_cgraph* gf,
+                                                  gf,
+                                                  &graph_cut_plan_cache_,
+                                                  params_tensor_set_,
+-                                                 get_desc().c_str());
++                                                 get_desc().c_str(),
++                                                 [this]() {
++                                                     if (auto manager = residency_manager.lock()) {
++                                                         manager->wait_for_background_loads();
++                                                     }
++                                                 });
+     return true;
+ }
+ 
+@@ -678,13 +686,18 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
+                 params_tensor_set_.insert(parameter);
+         }
+     }
++    if (graph_params_only_ != nullptr) {
++        const auto used = collect_used_param_tensors(graph);
++        graph_params_only_->insert(graph_params_only_->end(), used.begin(), used.end());
++        return std::nullopt;
++    }
+     timing_.build = ggml_time_us() - compute_start;
+     auto output   = execute_graph(graph, n_threads, no_return, read_outputs);
+     success       = output.has_value();
+-    LOG_INFO("[timing] %s compute: %.1f ms = graph %.1f, plan %.1f, weights %.1f, workspace %.1f, inputs %.1f, execute %.1f, output %.1f",
++    LOG_INFO("[timing] %s compute: %.1f ms = graph %.1f, plan %.1f, weights %.1f, workspace %.1f, inputs %.1f, execute %.1f (queue %.1f, load ahead %.1f), output %.1f",
+              get_desc().c_str(), (ggml_time_us() - compute_start) / 1000.0, timing_.build / 1000.0, timing_.plan / 1000.0,
+              timing_.weights / 1000.0, timing_.workspace / 1000.0, timing_.inputs / 1000.0, timing_.execute / 1000.0,
+-             timing_.output / 1000.0);
++             timing_.queue / 1000.0, timing_.ahead / 1000.0, timing_.output / 1000.0);
+     if (success) {
+         cache_.graph_end(true);
+     }
+@@ -782,16 +795,34 @@ bool GGMLRunner::fits(const std::vector<DeviceMemoryRequest>& requests,
+     return true;
+ }
+ 
+-bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads) {
++bool GGMLRunner::streams_weights() const {
++    const auto manager = residency_manager.lock();
++    return manager != nullptr && manager->streams_weights();
++}
++
++bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads, const std::function<void()>& meanwhile) {
+     if (sd_backend_is_cpu(runtime_backend)) {
+         sd_backend_cpu_set_n_threads(runtime_backend, n_threads);
+     }
+     if (workspace_.cpu_backend() != nullptr) {
+         sd_backend_cpu_set_n_threads(workspace_.cpu_backend(), n_threads);
+     }
+-    auto scheduler = workspace_.scheduler();
++    PhaseTimer timer;
++    auto scheduler   = workspace_.scheduler();
++    // A device that computes on its own once it has the operations.
++    using start_fn   = void (*)(ggml_backend_t);
++    const auto start = scheduler == nullptr && sd_get_backend_eval_callback() == nullptr && streams_weights()
++                           ? reinterpret_cast<start_fn>(hexagon_backend_proc(runtime_backend, "ggml_backend_hexagon_flush"))
++                           : nullptr;
++    if (start == nullptr) {
++        meanwhile();
++        timer.mark(timing_.ahead);
++    }
+     ggml_status status;
+-    if (scheduler != nullptr) {
++    if (start != nullptr) {
++        status = ggml_backend_graph_compute_async(runtime_backend, graph);
++        start(runtime_backend);
++    } else if (scheduler != nullptr) {
+         if (sd_get_backend_eval_callback() != nullptr && !multi_device_eval_callback_warned) {
+             LOG_WARN("%s: eval callback is not supported with the backend scheduler; ignoring", get_desc().c_str());
+             multi_device_eval_callback_warned = true;
+@@ -802,6 +833,11 @@ bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads) {
+                                                              sd_get_backend_eval_callback(),
+                                                              sd_get_backend_eval_callback_data());
+     }
++    timer.mark(timing_.queue);
++    if (start != nullptr && status == GGML_STATUS_SUCCESS) {
++        meanwhile();
++        timer.mark(timing_.ahead);
++    }
+     workspace_.synchronize();
+     if (status != GGML_STATUS_SUCCESS) {
+         LOG_ERROR("%s compute failed: %s", get_desc().c_str(), ggml_status_to_string(status));
+@@ -893,7 +929,8 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+     SegmentGraphBindings bindings(cut_cache_, plan, graph);
+     SegmentWeightPipeline weights(manager, runtime_backend, reinterpret_cast<uintptr_t>(this),
+                                   graph, plan, params_tensor_set_,
+-                                  segmented && manager != nullptr && manager->prefetch_enabled());
++                                  segmented && manager != nullptr && manager->prefetch_enabled(),
++                                  &streaming_plan_);
+ 
+     std::map<ggml_backend_t, size_t> peak_compute_bytes;
+     auto track_compute_buffer = [&](ggml_backend_t backend) {
+@@ -962,9 +999,32 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+         if (!workspace_.prepare(measurement) || !ensure_capacity()) {
+             return fail_segment("workspace capacity check");
+         }
+-        if (!workspace_.allocate(segment_graph, [&](ggml_backend_sched_t scheduler, ggml_cgraph* current) {
++        if (segmented && streams_weights()) {
++            cut_cache_.bind_outputs(graph, segment);
++        }
++        auto allocate = [&]() {
++            return workspace_.allocate(segment_graph, [&](ggml_backend_sched_t scheduler, ggml_cgraph* current) {
+                 pin_multi_device_nodes(scheduler, current);
+-            })) {
++            });
++        };
++        // The device can have enough memory for the workspace, but with weights in the middle of it. Then the
++        // workspace's place comes first and the weights go where they fit.
++        auto allocate_before_weights = [&]() {
++            if (measurement.scheduler || !streams_weights()) {
++                return false;
++            }
++            LOG_INFO("%s: no room for the workspace in one piece, loading the weights again around it", get_desc().c_str());
++            std::unique_ptr<struct ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> room(nullptr, ggml_backend_buffer_free);
++            if (!weights.segment_reload(index, [&]() {
++                    room.reset(ggml_backend_alloc_buffer(runtime_backend, measurement.buffers.front().bytes));
++                    return room != nullptr;
++                })) {
++                return false;
++            }
++            room.reset();
++            return workspace_.prepare(measurement) && allocate();
++        };
++        if (!allocate() && !allocate_before_weights()) {
+             return fail_segment("workspace allocation");
+         }
+         for (const auto& size : measurement.buffers) {
+@@ -997,13 +1057,15 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+         timer.mark(timing_.workspace);
+         copy_data_to_backend_tensor(segment_graph, false);
+         timer.mark(timing_.inputs);
+-        auto prefetch_requests = memory_requests(measurement.buffers, new_cache_bytes);
+-        if (!prefetch_requests.empty()) {
+-            weights.enqueue_next(index, prefetch_requests.front());
+-        }
++        const auto prefetch_requests = memory_requests(measurement.buffers, new_cache_bytes);
++        auto load_next               = [&]() {
++            if (!prefetch_requests.empty()) {
++                weights.enqueue_next(index, prefetch_requests.front());
++            }
++        };
+         LOG_DEBUG("%s executing segment %zu/%zu: %s", get_desc().c_str(),
+                   index + 1, plan.segments.size(), segment.group_name.c_str());
+-        if (!execute_segment(segment_graph, n_threads) ||
++        if (!execute_segment(segment_graph, n_threads, load_next) ||
+             !cache_.capture(segment_graph) ||
+             !cut_cache_.capture(graph, segment, get_desc().c_str())) {
+             return fail_segment("execution or output caching");
+diff --git a/src/core/ggml_runner.h b/src/core/ggml_runner.h
+index 9498b3e..c940947 100644
+--- a/src/core/ggml_runner.h
++++ b/src/core/ggml_runner.h
+@@ -15,6 +15,7 @@
+ #include "core/compute_workspace.h"
+ #include "core/ggml_graph_cut.h"
+ #include "core/runner_cache.h"
++#include "core/segment_weight_pipeline.h"
+ #include "core/tensor_ggml.hpp"
+ #include "core/util.h"
+ #include "device_residency_manager.h"
+@@ -116,13 +117,17 @@ struct GGMLRunner {
+ private:
+     std::map<ggml_backend_t, size_t> logged_compute_bytes_;
+     size_t logged_segment_count_ = 0;
++    sd::SegmentStreamingPlan streaming_plan_;
++    std::vector<ggml_tensor*>* graph_params_only_ = nullptr;
+ 
+     sd::ComputeWorkspace::Measurement measure(ggml_cgraph* graph, size_t direct_bytes);
+     std::vector<DeviceMemoryRequest> memory_requests(const std::vector<sd::BackendBufferSize>& sizes,
+                                                      size_t pending_cache_bytes) const;
+     bool fits(const std::vector<DeviceMemoryRequest>& requests,
+               const std::vector<ggml_tensor*>& params) const;
+-    bool execute_segment(ggml_cgraph* graph, int n_threads);
++    bool streams_weights() const;
++    // `meanwhile` is work for this thread while the device computes.
++    bool execute_segment(ggml_cgraph* graph, int n_threads, const std::function<void()>& meanwhile);
+     std::optional<sd::Tensor<float>> execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs);
+ 
+ protected:
+@@ -146,6 +151,8 @@ protected:
+         int64_t workspace = 0;
+         int64_t inputs    = 0;
+         int64_t execute   = 0;
++        int64_t queue     = 0;  // the part of execute until the device has all operations
++        int64_t ahead     = 0;  // the part of execute to start what is loaded meanwhile
+         int64_t output    = 0;
+     };
+     ComputeTiming timing_;
+@@ -329,6 +336,16 @@ public:
+                                              bool no_return                            = false,
+                                              const std::function<bool()>& read_outputs = {});
+ 
++    // The weights of the graphs that `run` computes. compute() only builds them and returns nothing: the
++    // backend sees how the weights are used, which decides on the layout some of them are loaded in.
++    std::vector<ggml_tensor*> collect_graph_params(const std::function<void()>& run) {
++        std::vector<ggml_tensor*> params;
++        graph_params_only_ = &params;
++        run();
++        graph_params_only_ = nullptr;
++        return params;
++    }
++
+     void set_flash_attention_enabled(bool enabled) {
+         flash_attn_enabled = enabled;
+     }
+diff --git a/src/core/range_reader.h b/src/core/range_reader.h
+new file mode 100644
+index 0000000..c139156
+--- /dev/null
++++ b/src/core/range_reader.h
+@@ -0,0 +1,133 @@
++#ifndef __SD_CORE_RANGE_READER_H__
++#define __SD_CORE_RANGE_READER_H__
++
++#include <algorithm>
++#include <atomic>
++#include <cerrno>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++#ifndef _WIN32
++#include <fcntl.h>
++#include <sys/syscall.h>
++#include <sys/uio.h>
++#include <unistd.h>
++#endif
++#if defined(__linux__) && defined(O_DIRECT) && defined(__NR_preadv2)
++#define SD_DIRECT_READS 1
++#endif
++#ifdef __ANDROID__
++#include <android/api-level.h>
++#endif
++
++namespace sd {
++    // Reads ranges of a file from any number of threads. `uncached` is for data that will not be read again
++    // soon: what the page cache has is taken from there, and the rest is read past it. Filling the page
++    // cache costs a copy, and when memory is short, the time to push out other pages.
++    class RangeReader {
++    public:
++        RangeReader(const std::string& path, bool uncached) {
++#ifndef _WIN32
++            fd_ = open(path.c_str(), O_RDONLY | O_CLOEXEC);
++#ifdef SD_DIRECT_READS
++            if (fd_ >= 0 && uncached && may_probe_page_cache()) {
++                direct_fd_ = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
++            }
++#endif
++            direct_ = direct_fd_ >= 0;
++#endif
++            (void)path;
++            (void)uncached;
++        }
++        RangeReader(const RangeReader&)            = delete;
++        RangeReader& operator=(const RangeReader&) = delete;
++        ~RangeReader() {
++#ifndef _WIN32
++            for (int fd : {fd_, direct_fd_}) {
++                if (fd >= 0) {
++                    close(fd);
++                }
++            }
++#endif
++        }
++
++        bool valid() const { return fd_ >= 0; }
++        bool direct() const { return direct_; }
++
++        // The data is somewhere in `buffer`, which can be used again for the next call. Null on failure.
++        const uint8_t* read(std::vector<uint8_t>& buffer, uint64_t offset, size_t size) {
++#ifndef _WIN32
++            const size_t needed = size + 3 * ALIGNMENT;
++            if (buffer.size() < needed) {
++                buffer.resize(needed);
++            }
++            // An address with the same offset in its page as the data in the file.
++            const uintptr_t start = (reinterpret_cast<uintptr_t>(buffer.data()) + ALIGNMENT - 1) & ~(ALIGNMENT - 1);
++            uint8_t* data         = reinterpret_cast<uint8_t*>(start) + offset % ALIGNMENT;
++            size_t done           = 0;
++#ifdef SD_DIRECT_READS
++            if (direct_) {
++                while (done < size) {
++                    iovec part{data + done, size - done};
++                    const long n = syscall(__NR_preadv2, fd_, &part, 1, static_cast<long>(offset + done), 0L, ONLY_CACHED);
++                    if (n <= 0) {
++                        break;
++                    }
++                    done += static_cast<size_t>(n);
++                }
++                if (done < size) {
++                    // Whole pages around what is missing; the bytes in front of it are read again.
++                    const size_t before = (offset + done) % ALIGNMENT;
++                    uint8_t* aligned    = data + done - before;
++                    const size_t length = (size - done + before + ALIGNMENT - 1) & ~(ALIGNMENT - 1);
++                    const ssize_t n     = pread(direct_fd_, aligned, length, static_cast<off_t>(offset + done - before));
++                    if (n > static_cast<ssize_t>(before)) {
++                        done = std::min(size, done + static_cast<size_t>(n) - before);
++                    } else if (n < 0 && errno != EINTR) {
++                        direct_ = false;  // this file system cannot do it
++                    }
++                }
++            }
++#endif
++            while (done < size) {
++                const ssize_t n = pread(fd_, data + done, size - done, static_cast<off_t>(offset + done));
++                if (n < 0 && errno == EINTR) {
++                    continue;
++                }
++                if (n <= 0) {
++                    return nullptr;
++                }
++                done += static_cast<size_t>(n);
++            }
++            return data;
++#else
++            (void)buffer;
++            (void)offset;
++            (void)size;
++            return nullptr;
++#endif
++        }
++
++    private:
++        static constexpr uintptr_t ALIGNMENT = 4096;
++        static constexpr int ONLY_CACHED     = 8;  // RWF_NOWAIT, which not every libc has in <sys/uio.h>
++
++        int fd_        = -1;
++        int direct_fd_ = -1;
++        std::atomic<bool> direct_{false};
++
++#ifndef _WIN32
++        // Android ends an app that uses a system call its version does not know.
++        static bool may_probe_page_cache() {
++#ifdef __ANDROID__
++            return android_get_device_api_level() >= 33;
++#else
++            return true;
++#endif
++        }
++#endif
++    };
++}
++
++#endif  // __SD_CORE_RANGE_READER_H__
+diff --git a/src/core/runner_cache.cpp b/src/core/runner_cache.cpp
+index 5f9faa4..8d44924 100644
+--- a/src/core/runner_cache.cpp
++++ b/src/core/runner_cache.cpp
+@@ -24,7 +24,7 @@ namespace sd {
+         ggml_free(context);
+     }
+ 
+-    static std::unique_ptr<CachedTensor> allocate_tensor(ggml_backend_t backend,
++    std::unique_ptr<CachedTensor> CachedTensor::allocate(ggml_backend_t backend,
+                                                          const std::string& name,
+                                                          const ggml_tensor* source) {
+         auto entry     = std::make_unique<CachedTensor>();
+@@ -37,14 +37,11 @@ namespace sd {
+         std::copy(std::begin(source->nb), std::end(source->nb), std::begin(entry->tensor->nb));
+         ggml_set_name(entry->tensor, name.c_str());
+         entry->buffer = ggml_backend_alloc_ctx_tensors(entry->context, backend);
+-        if (entry->buffer == nullptr) {
+-            return nullptr;
+-        }
+-        return entry;
++        return entry->buffer == nullptr ? nullptr : std::move(entry);
+     }
+ 
+     ggml_tensor* RunnerCache::allocate_state(const std::string& name, const ggml_tensor* shape) {
+-        auto entry = allocate_tensor(backend_, name, shape);
++        auto entry = CachedTensor::allocate(backend_, name, shape);
+         if (!entry) {
+             return nullptr;
+         }
+@@ -59,7 +56,7 @@ namespace sd {
+         if (ggml_graph_cut::tensor_buffer(source) == nullptr) {
+             return nullptr;
+         }
+-        auto entry = allocate_tensor(backend, name, source);
++        auto entry = allocate(backend, name, source);
+         if (!entry) {
+             return nullptr;
+         }
+@@ -203,6 +200,29 @@ namespace sd {
+         }
+     }
+ 
++    void GraphCutTensorCache::bind_outputs(ggml_cgraph* graph, const ggml_graph_cut::Segment& segment) {
++        bound_.clear();
++        for (int index : segment.output_node_indices) {
++            auto output = ggml_graph_node(graph, index);
++            if (!ggml_graph_cut::is_graph_cut_tensor(output) || !segment.future_cut_names.count(output->name) ||
++                output->view_src != nullptr || output->buffer != nullptr || output->data != nullptr ||
++                output->op == GGML_OP_NONE || output->op == GGML_OP_RESHAPE || output->op == GGML_OP_VIEW ||
++                output->op == GGML_OP_PERMUTE || output->op == GGML_OP_TRANSPOSE || !ggml_is_contiguous(output) ||
++                !ggml_backend_supports_op(backend_, output)) {
++                continue;
++            }
++            auto entry = CachedTensor::allocate(backend_, output->name, output);
++            if (entry == nullptr ||
++                ggml_backend_tensor_alloc(entry->buffer, output, entry->tensor->data) != GGML_STATUS_SUCCESS) {
++                output->buffer = nullptr;
++                output->data   = nullptr;
++                output->extra  = nullptr;
++                continue;
++            }
++            bound_[output->name] = std::move(entry);
++        }
++    }
++
+     bool GraphCutTensorCache::capture(ggml_cgraph* graph,
+                                       const ggml_graph_cut::Segment& segment,
+                                       const char* log_desc) {
+@@ -216,9 +236,13 @@ namespace sd {
+             }
+             auto source = ggml_graph_cut::cache_source_tensor(output);
+             std::unique_ptr<CachedTensor> entry;
++            auto bound = bound_.find(output->name);
++            if (bound != bound_.end() && bound->second->tensor->data == output->data) {
++                entry = std::move(bound->second);
++            }
+             // A single contiguous cut can reuse the input slot after its last
+             // consumer has been submitted on the same backend.
+-            if (segment.output_node_indices.size() == 1 && !source->view_src && ggml_is_contiguous(source) &&
++            if (!entry && segment.output_node_indices.size() == 1 && !source->view_src && ggml_is_contiguous(source) &&
+                 source->buffer && ggml_backend_buffer_get_type(source->buffer) == ggml_backend_get_default_buffer_type(backend_)) {
+                 for (auto it = tensors_.begin(); it != tensors_.end(); ++it) {
+                     auto cached = it->second->tensor;
+@@ -244,6 +268,7 @@ namespace sd {
+             ++copied_count;
+             tensors_[output->name] = std::move(entry);
+         }
++        bound_.clear();
+         ggml_backend_synchronize(backend_);
+         if (copied_count > 0) {
+             LOG_DEBUG("%s graph cut cache added %6.2f MB (%zu tensors)",
+diff --git a/src/core/runner_cache.h b/src/core/runner_cache.h
+index 402825d..fab69c4 100644
+--- a/src/core/runner_cache.h
++++ b/src/core/runner_cache.h
+@@ -18,6 +18,9 @@ namespace sd {
+         ggml_backend_buffer_t buffer = nullptr;
+         ggml_tensor* tensor          = nullptr;
+         ~CachedTensor();
++        static std::unique_ptr<CachedTensor> allocate(ggml_backend_t backend,
++                                                      const std::string& name,
++                                                      const ggml_tensor* source);
+         static std::unique_ptr<CachedTensor> copy(ggml_backend_t backend,
+                                                   const std::string& name,
+                                                   ggml_tensor* source);
+@@ -50,6 +53,7 @@ namespace sd {
+     class GraphCutTensorCache {
+         ggml_backend_t backend_;
+         CachedTensors tensors_;
++        CachedTensors bound_;  // the running segment writes these itself
+ 
+     public:
+         explicit GraphCutTensorCache(ggml_backend_t backend)
+@@ -58,9 +62,15 @@ namespace sd {
+         size_t resident_bytes(ggml_backend_dev_t device) const;
+         size_t estimate_output_bytes(ggml_cgraph* graph,
+                                      const ggml_graph_cut::Segment& segment) const;
++        // Let the segment write its cut tensors straight into the cache: call this before its graph is
++        // allocated. capture() copies the ones that cannot be bound.
++        void bind_outputs(ggml_cgraph* graph, const ggml_graph_cut::Segment& segment);
+         bool capture(ggml_cgraph* graph, const ggml_graph_cut::Segment& segment, const char* log_desc);
+         void prune(const std::unordered_set<std::string>& keep_names);
+-        void clear() { tensors_.clear(); }
++        void clear() {
++            bound_.clear();
++            tensors_.clear();
++        }
+     };
+ }
+ 
+diff --git a/src/core/segment_weight_pipeline.cpp b/src/core/segment_weight_pipeline.cpp
+index 127d8a4..003f8aa 100644
+--- a/src/core/segment_weight_pipeline.cpp
++++ b/src/core/segment_weight_pipeline.cpp
+@@ -1,8 +1,10 @@
+ #include "core/segment_weight_pipeline.h"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #include "core/ggml_graph_cut.h"
++#include "core/util.h"
+ #include "device_residency_manager.h"
+ 
+ namespace sd {
+@@ -24,11 +26,13 @@ namespace sd {
+         ggml_cgraph* graph,
+         const ggml_graph_cut::Plan& plan,
+         const std::unordered_set<const ggml_tensor*>& params,
+-        bool enabled)
++        bool enabled,
++        SegmentStreamingPlan* streaming)
+         : residency_manager_(residency_manager),
+           compute_backend_(compute_backend),
+           owner_id_(owner_id),
+-          enabled_(enabled && residency_manager != nullptr) {
++          enabled_(enabled && residency_manager != nullptr),
++          streaming_(streaming != nullptr ? streaming : &own_streaming_) {
+         segment_params_.resize(plan.segments.size());
+         for (size_t segment_index = 0; segment_index < plan.segments.size(); ++segment_index) {
+             std::unordered_set<ggml_tensor*> seen;
+@@ -40,6 +44,15 @@ namespace sd {
+                 }
+             }
+         }
++        finished_params_.resize(segment_params_.size());
++        std::unordered_set<ggml_tensor*> used_later;
++        for (size_t segment_index = segment_params_.size(); segment_index-- > 0;) {
++            for (ggml_tensor* param : segment_params_[segment_index]) {
++                if (used_later.insert(param).second) {
++                    finished_params_[segment_index].push_back(param);
++                }
++            }
++        }
+     }
+ 
+     SegmentWeightPipeline::~SegmentWeightPipeline() {
+@@ -56,8 +69,188 @@ namespace sd {
+         return SIZE_MAX;
+     }
+ 
+-    std::vector<std::vector<ggml_tensor*>> SegmentWeightPipeline::preferred_eviction_order() const {
+-        return {segment_params_.rbegin(), segment_params_.rend()};
++    bool SegmentWeightPipeline::is_streamed(size_t segment_index) const {
++        return segment_index < streaming_->streamed.size() && streaming_->streamed[segment_index];
++    }
++
++    bool SegmentWeightPipeline::is_loaded_again(size_t segment_index) const {
++        auto manager = residency_manager_.lock();
++        return is_streamed(segment_index) && manager != nullptr && manager->another_run_follows();
++    }
++
++    // If the device cannot hold all segments, some of them have to be loaded in every run. Evicting the last
++    // ones is optimal in what it loads, but then these loads follow each other without a pause while nothing
++    // is loaded during the segments before. Choose segments that are spread over the graph instead: each of
++    // them can then be loaded while the ones in between run.
++    void SegmentWeightPipeline::plan_streaming(size_t segment_index, const DeviceMemoryRequest& request) {
++        auto manager = residency_manager_.lock();
++        if (streaming_checked_ || manager == nullptr) {
++            return;
++        }
++        std::vector<size_t> bytes;
++        std::vector<ggml_tensor*> all;
++        for (const auto& segment : segment_params_) {
++            bytes.push_back(segment.empty() ? 0 : manager->weight_capacity(request, segment).second);
++            all.insert(all.end(), segment.begin(), segment.end());
++        }
++        largest_segment_bytes_ = *std::max_element(bytes.begin(), bytes.end());
++        const bool known       = streaming_->segment_bytes == bytes;
++        if (!known) {
++            *streaming_ = {};
++        }
++        if (bytes[segment_index] < largest_segment_bytes_ / 2) {
++            return;  // its buffers say nothing about those of a typical segment
++        }
++        streaming_checked_         = true;
++        const auto [fits, total]   = manager->weight_capacity(request, all);
++        if (known && fits >= streaming_->min_capacity && fits <= streaming_->max_capacity) {
++            return;
++        }
++        streaming_->segment_bytes = bytes;
++        streaming_->streamed.assign(bytes.size(), false);
++        streaming_->min_capacity = total;
++        streaming_->max_capacity = SIZE_MAX;
++        if (fits >= total) {
++            return;
++        }
++        std::vector<size_t> large;
++        for (size_t i = 0; i < bytes.size(); ++i) {
++            if (bytes[i] >= largest_segment_bytes_ / 2) {
++                large.push_back(i);
++            }
++        }
++        for (size_t count = 1; count <= large.size(); ++count) {
++            // One of them is loaded while others run; if they are close together the last one is still there.
++            const size_t in_flight = (large.size() >= 3 * count ? 1 : 2) * largest_segment_bytes_;
++            size_t resident        = total;
++            std::vector<bool> streamed(bytes.size(), false);
++            for (size_t i = 0; i < count; ++i) {
++                const size_t segment = large[(2 * i + 1) * large.size() / (2 * count)];
++                streamed[segment]    = true;
++                resident -= bytes[segment];
++            }
++            if (resident + in_flight <= fits || count == large.size()) {
++                streaming_->streamed     = std::move(streamed);
++                streaming_->min_capacity = resident + in_flight;
++                streaming_->max_capacity = resident + in_flight + largest_segment_bytes_ * 3 / 2;
++                break;
++            }
++        }
++        LOG_INFO("[timing] params: %zu of %zu large segments are streamed, room for %zu of %zu MiB",
++                 static_cast<size_t>(std::count(streaming_->streamed.begin(), streaming_->streamed.end(), true)),
++                 large.size(), fits >> 20, total >> 20);
++    }
++
++    std::vector<std::vector<ggml_tensor*>> SegmentWeightPipeline::preferred_eviction_order(size_t segment_index) const {
++        std::vector<std::vector<ggml_tensor*>> order;
++        // Those that are streamed anyway: first the ones that have run, their next use is the farthest.
++        for (size_t i = std::min(segment_index, segment_params_.size()); i-- > 0;) {
++            if (is_streamed(i)) {
++                order.push_back(segment_params_[i]);
++            }
++        }
++        for (size_t i = segment_params_.size(); i-- > segment_index + 1;) {
++            if (is_streamed(i)) {
++                order.push_back(segment_params_[i]);
++            }
++        }
++        order.insert(order.end(), segment_params_.rbegin(), segment_params_.rend());
++        return order;
++    }
++
++    std::vector<size_t> SegmentWeightPipeline::next_missing_segments(size_t segment_index) const {
++        std::vector<size_t> missing;
++        auto manager = residency_manager_.lock();
++        if (manager == nullptr) {
++            return missing;
++        }
++        const size_t count = segment_params_.size();
++        for (size_t step = 1; step < count && missing.size() < READAHEAD_SEGMENTS; ++step) {
++            const size_t i = (segment_index + step) % count;
++            if (i < segment_index && !manager->another_run_follows()) {
++                break;
++            }
++            if (!segment_params_[i].empty() && !manager->all_loaded(segment_params_[i])) {
++                missing.push_back(i);
++            }
++        }
++        return missing;
++    }
++
++    // Let storage work on what later loads need.
++    void SegmentWeightPipeline::read_ahead(const std::vector<size_t>& segments) {
++        std::vector<ggml_tensor*> params;
++        for (size_t i : segments) {
++            params.insert(params.end(), segment_params_[i].begin(), segment_params_[i].end());
++        }
++        auto manager = residency_manager_.lock();
++        if (manager == nullptr || !manager->readahead_params(params)) {
++            disable();
++        }
++    }
++
++    // False if there is no room for all of it, or if it cannot be loaded in the background.
++    bool SegmentWeightPipeline::load_segment_ahead(size_t segment_index, size_t target, const DeviceMemoryRequest& request) {
++        auto manager = residency_manager_.lock();
++        // Take the room from those that have run, are loaded again anyway and are needed later than the target.
++        std::vector<std::vector<ggml_tensor*>> evictable;
++        for (size_t i = segment_index; i-- > 0;) {
++            if (is_streamed(i) && (target > segment_index || i > target)) {
++                evictable.push_back(segment_params_[i]);
++            }
++        }
++        std::vector<std::vector<ggml_tensor*>> groups;
++        std::vector<ggml_tensor*> params;
++        bool complete = true;
++        for (auto& buffer : manager->missing_buffers(segment_params_[target])) {
++            params.insert(params.end(), buffer.first.begin(), buffer.first.end());
++            if (!manager->try_make_room(request, params, evictable)) {
++                complete = false;
++                break;
++            }
++            groups.push_back(std::move(buffer.first));
++        }
++        return !groups.empty() && manager->load_params_in_background(groups, is_loaded_again(target)) && complete;
++    }
++
++    // The next segment is there or on its way. Give the loader the ones after it to work on, then the model
++    // that runs after this one.
++    void SegmentWeightPipeline::load_ahead(size_t segment_index, const DeviceMemoryRequest& request) {
++        auto manager = residency_manager_.lock();
++        if (manager == nullptr || !manager->streams_weights()) {
++            return;
++        }
++        bool loader_waits = false;
++        // The limit is for loads that fail: they leave the loader free and their segment missing.
++        for (int i = 0; i < 4 && !loader_waits && !manager->background_loader_busy(); ++i) {
++            const auto missing = next_missing_segments(segment_index);
++            if (missing.empty()) {
++                if (!manager->load_next_model_part(request)) {
++                    return;
++                }
++            } else {
++                loader_waits = !load_segment_ahead(segment_index, missing.front(), request);
++            }
++        }
++        auto missing = next_missing_segments(segment_index);
++        if (!loader_waits) {
++            // While there still is room, the ones after them need new memory, which can take as long to get as
++            // the device computes.
++            std::vector<ggml_tensor*> upcoming;
++            for (size_t i = 0; i < missing.size() && i < 2; ++i) {
++                upcoming.insert(upcoming.end(), segment_params_[missing[i]].begin(), segment_params_[missing[i]].end());
++                if (!manager->fits_compute_backend_capacity(request, upcoming)) {
++                    break;
++                }
++                manager->reserve_params_memory(segment_params_[missing[i]]);
++            }
++            // The loader reads the others itself, without going through the page cache.
++            missing.erase(std::remove_if(missing.begin(), missing.end(), [&](size_t i) { return !is_loaded_again(i); }),
++                          missing.end());
++        }
++        if (!missing.empty()) {
++            read_ahead(missing);
++        }
+     }
+ 
+     void SegmentWeightPipeline::disable() {
+@@ -94,7 +287,7 @@ namespace sd {
+         protected_params.insert(protected_params.end(), queued_params_.begin(), queued_params_.end());
+         for (const auto& request : requests) {
+             if (!manager->ensure_compute_backend_capacity(request, segment_params_[segment_index],
+-                                                          preferred_eviction_order(), protected_params)) {
++                                                          preferred_eviction_order(segment_index), protected_params)) {
+                 return false;
+             }
+         }
+@@ -125,15 +318,43 @@ namespace sd {
+         pinned_params_.clear();
+     }
+ 
++    bool SegmentWeightPipeline::segment_reload(size_t segment_index, const std::function<bool()>& take_room) {
++        auto manager = residency_manager_.lock();
++        if (manager == nullptr) {
++            return false;
++        }
++        segment_end();
++        clear();
++        std::vector<ggml_tensor*> all;
++        for (const auto& segment : segment_params_) {
++            all.insert(all.end(), segment.begin(), segment.end());
++        }
++        manager->evict_compute_backend_params(all);
++        return take_room() && segment_start(segment_index, [] { return true; });
++    }
++
+     void SegmentWeightPipeline::enqueue_next(
+         size_t segment_index,
+         const DeviceMemoryRequest& request) {
+         if (!enabled_ || queued_segment_ != SIZE_MAX) {
+             return;
+         }
++        auto manager = residency_manager_.lock();
++        if (manager == nullptr) {
++            disable();
++            return;
++        }
++        DeviceMemoryRequest device_request = request;
++        device_request.compute_backend     = compute_backend_;
++        device_request.owner_id            = owner_id_;
++        if (segment_index > 0) {
++            manager->release_used_params(finished_params_[segment_index - 1]);
++        }
++        plan_streaming(segment_index, device_request);
+ 
+         const size_t next_segment = next_parameter_segment(segment_index);
+         if (next_segment == SIZE_MAX) {
++            load_ahead(segment_index, device_request);
+             return;
+         }
+ 
+@@ -148,41 +369,40 @@ namespace sd {
+             }
+         }
+         if (params.empty()) {
++            load_ahead(segment_index, device_request);
+             return;
+         }
+ 
+-        auto manager = residency_manager_.lock();
+-        if (manager == nullptr) {
+-            disable();
+-            return;
+-        }
+         const WeightResidencyInfo residency =
+             manager->inspect_compute_backend_params(params);
+         if (residency.missing_bytes == 0) {
++            load_ahead(segment_index, device_request);
+             return;
+         }
+         if (!residency.async_prefetch_supported) {
+-            // Weights that load straight from the file: let storage work during this segment.
+-            std::vector<ggml_tensor*> ahead;
+-            size_t segment = next_segment;
+-            for (int i = 0; i < READAHEAD_SEGMENTS && segment != SIZE_MAX; ++i) {
+-                ahead.insert(ahead.end(), segment_params_[segment].begin(), segment_params_[segment].end());
+-                segment = next_parameter_segment(segment);
+-            }
+-            if (!manager->readahead_params(ahead)) {
+-                disable();
++            // Weights that load straight from the file, or from a copy in RAM: fill the next segment's during
++            // this one, whatever has to be evicted for it.
++            std::vector<ggml_tensor*> both = segment_params_[segment_index];
++            both.insert(both.end(), params.begin(), params.end());
++            std::vector<std::vector<ggml_tensor*>> groups;
++            for (auto& buffer : manager->missing_buffers(segment_params_[next_segment])) {
++                groups.push_back(std::move(buffer.first));
++            }
++            if (manager->budget_holds(device_request, both) &&
++                manager->ensure_compute_backend_capacity(device_request, params, preferred_eviction_order(segment_index), both) &&
++                manager->load_params_in_background(groups, is_loaded_again(next_segment))) {
++                load_ahead(segment_index, device_request);
++            } else {
++                read_ahead(next_missing_segments(segment_index));
+             }
+             return;
+         }
+ 
+-        DeviceMemoryRequest backend_request        = request;
+-        backend_request.compute_backend            = compute_backend_;
+-        backend_request.owner_id                   = owner_id_;
+         std::vector<ggml_tensor*> protected_params = segment_params_[segment_index];
+         protected_params.insert(protected_params.end(), params.begin(), params.end());
+-        if (!manager->ensure_compute_backend_capacity(backend_request,
++        if (!manager->ensure_compute_backend_capacity(device_request,
+                                                       params,
+-                                                      preferred_eviction_order(),
++                                                      preferred_eviction_order(segment_index),
+                                                       protected_params)) {
+             disable();
+             return;
+diff --git a/src/core/segment_weight_pipeline.h b/src/core/segment_weight_pipeline.h
+index abb3829..a16125c 100644
+--- a/src/core/segment_weight_pipeline.h
++++ b/src/core/segment_weight_pipeline.h
+@@ -20,21 +20,44 @@ namespace sd::ggml_graph_cut {
+ }
+ 
+ namespace sd {
++    // Which segments give up their memory when the device cannot hold them all. A runner keeps it, so that
++    // it stays the same from one run of its graph to the next.
++    struct SegmentStreamingPlan {
++        std::vector<size_t> segment_bytes;
++        std::vector<bool> streamed;
++        size_t min_capacity = 0;  // room it was made for
++        size_t max_capacity = 0;
++    };
++
+     class SegmentWeightPipeline {
+     private:
+         std::weak_ptr<DeviceResidencyManager> residency_manager_;
+         ggml_backend_t compute_backend_ = nullptr;
+         uintptr_t owner_id_             = 0;
+         std::vector<std::vector<ggml_tensor*>> segment_params_;
++        std::vector<std::vector<ggml_tensor*>> finished_params_;  // those no later segment uses
+         std::vector<ggml_tensor*> queued_params_;
+         std::vector<ggml_tensor*> pinned_params_;
+         size_t queued_segment_ = SIZE_MAX;
++        size_t largest_segment_bytes_ = 0;
++        SegmentStreamingPlan own_streaming_;
++        SegmentStreamingPlan* streaming_ = nullptr;
++        bool streaming_checked_          = false;
+         bool enabled_          = true;
+ 
+-        static constexpr int READAHEAD_SEGMENTS = 3;
++        static constexpr size_t READAHEAD_SEGMENTS = 3;
+ 
+         size_t next_parameter_segment(size_t segment_index) const;
+-        std::vector<std::vector<ggml_tensor*>> preferred_eviction_order() const;
++        bool is_streamed(size_t segment_index) const;
++        bool is_loaded_again(size_t segment_index) const;
++        void plan_streaming(size_t segment_index, const DeviceMemoryRequest& request);
++        std::vector<std::vector<ggml_tensor*>> preferred_eviction_order(size_t segment_index) const;
++        // The next segments with weights that are neither there nor being loaded, across the end of the graph
++        // if it runs again.
++        std::vector<size_t> next_missing_segments(size_t segment_index) const;
++        void read_ahead(const std::vector<size_t>& segments);
++        bool load_segment_ahead(size_t segment_index, size_t target, const DeviceMemoryRequest& request);
++        void load_ahead(size_t segment_index, const DeviceMemoryRequest& request);
+         void disable();
+         void activate(size_t segment_index);
+         void clear();
+@@ -47,7 +70,8 @@ namespace sd {
+             ggml_cgraph* graph,
+             const ggml_graph_cut::Plan& plan,
+             const std::unordered_set<const ggml_tensor*>& params,
+-            bool enabled = true);
++            bool enabled                    = true,
++            SegmentStreamingPlan* streaming = nullptr);
+         ~SegmentWeightPipeline();
+ 
+         const std::vector<ggml_tensor*>& params(size_t index) const { return segment_params_[index]; }
+@@ -55,6 +79,9 @@ namespace sd {
+                                      const std::vector<DeviceMemoryRequest>& requests);
+         bool segment_start(size_t segment_index, const std::function<bool()>& ensure_capacity);
+         void segment_end();
++        // Takes all weights off the device and loads those of the running segment again, around the memory that
++        // take_room() takes in between.
++        bool segment_reload(size_t segment_index, const std::function<bool()>& take_room);
+         // Prefetch is best effort; segment_start falls back to synchronous loading.
+         void enqueue_next(size_t segment_index,
+                           const DeviceMemoryRequest& request);
+diff --git a/src/core/serial_worker.h b/src/core/serial_worker.h
+new file mode 100644
+index 0000000..fb94312
+--- /dev/null
++++ b/src/core/serial_worker.h
+@@ -0,0 +1,86 @@
++#ifndef __SD_CORE_SERIAL_WORKER_H__
++#define __SD_CORE_SERIAL_WORKER_H__
++
++#include <condition_variable>
++#include <cstdint>
++#include <deque>
++#include <functional>
++#include <mutex>
++#include <thread>
++#include <utility>
++
++namespace sd {
++    // Runs jobs one after another on a thread of its own.
++    class SerialWorker {
++    public:
++        ~SerialWorker() {
++            {
++                std::lock_guard<std::mutex> lock(mutex_);
++                stop_ = true;
++            }
++            cv_.notify_all();
++            if (thread_.joinable()) {
++                thread_.join();
++            }
++        }
++
++        // Jobs are numbered in the order they run in, the first one is 1.
++        uint64_t submit(std::function<void()> job) {
++            uint64_t ticket;
++            {
++                std::lock_guard<std::mutex> lock(mutex_);
++                jobs_.push_back(std::move(job));
++                ticket = ++submitted_;
++            }
++            if (!thread_.joinable()) {
++                thread_ = std::thread([this] { run(); });
++            }
++            cv_.notify_all();
++            return ticket;
++        }
++
++        bool finished(uint64_t ticket) const {
++            std::lock_guard<std::mutex> lock(mutex_);
++            return finished_ >= ticket;
++        }
++
++        void wait(uint64_t ticket) const {
++            std::unique_lock<std::mutex> lock(mutex_);
++            cv_.wait(lock, [&] { return finished_ >= ticket; });
++        }
++
++        void wait_all() const {
++            std::unique_lock<std::mutex> lock(mutex_);
++            cv_.wait(lock, [&] { return finished_ == submitted_; });
++        }
++
++    private:
++        mutable std::mutex mutex_;
++        mutable std::condition_variable cv_;
++        std::deque<std::function<void()>> jobs_;
++        uint64_t submitted_ = 0;
++        uint64_t finished_  = 0;
++        bool stop_          = false;
++        std::thread thread_;
++
++        void run() {
++            std::unique_lock<std::mutex> lock(mutex_);
++            while (true) {
++                cv_.wait(lock, [this] { return stop_ || !jobs_.empty(); });
++                if (jobs_.empty()) {
++                    return;
++                }
++                auto job = std::move(jobs_.front());
++                jobs_.pop_front();
++                lock.unlock();
++                job();
++                job = nullptr;
++                lock.lock();
++                ++finished_;
++                cv_.notify_all();
++            }
++        }
++    };
++}
++
++#endif  // __SD_CORE_SERIAL_WORKER_H__
+diff --git a/src/device_residency_manager.h b/src/device_residency_manager.h
+index e334cf6..02d093e 100644
+--- a/src/device_residency_manager.h
++++ b/src/device_residency_manager.h
+@@ -3,6 +3,7 @@
+ 
+ #include <cstdint>
+ #include <functional>
++#include <utility>
+ #include <vector>
+ 
+ #include "ggml-backend.h"
+@@ -65,9 +66,47 @@ struct DeviceResidencyManager {
+     virtual WeightPrefetchResult prefetch_params(
+         uintptr_t owner_id,
+         const std::vector<ggml_tensor*>& tensors)                                     = 0;
++    // Whether weights are streamed in the ways below. If not, prefetch_params() is all there is.
++    virtual bool streams_weights() const { return false; }
+     // Start reading weights that are neither loaded nor kept in RAM into the page cache; false if this
+     // manager does not do that. A hint: nothing has to wait for it.
+     virtual bool readahead_params(const std::vector<ggml_tensor*>& tensors) { return false; }
++    // Fill the missing ones of these weights on another thread while the device computes, each group in
++    // buffers of its own. The caller has made room for them. Loads run one after another in the order of
++    // these calls; from now on the weights count as resident, and preparing them waits for their load.
++    // `keep_copy`: they will be evicted and needed again, so keep a copy in RAM if there is enough. False if
++    // this manager or these weights do not support it; nothing has changed then.
++    virtual bool load_params_in_background(const std::vector<std::vector<ggml_tensor*>>& buffers, bool keep_copy) { return false; }
++    // Allocate the memory of the missing ones of these weights on another thread: they will be loaded soon,
++    // and there is room for them. A hint.
++    virtual void reserve_params_memory(const std::vector<ggml_tensor*>& tensors) {}
++    // Whether enough loads are waiting already to keep the loader busy during the next segments.
++    virtual bool background_loader_busy() const { return true; }
++    // Until no weights are being loaded any more.
++    virtual void wait_for_background_loads() const {}
++    // Load a part of the weights of the model that runs next in the same way. False if there is nothing left
++    // to load or no room for it.
++    virtual bool load_next_model_part(const DeviceMemoryRequest& request) { return false; }
++    // The graph does not use these weights again. Frees them if no other run needs them either.
++    virtual void release_used_params(const std::vector<ggml_tensor*>& tensors) {}
++    // Whether the same graph is going to run again after the current run.
++    virtual bool another_run_follows() const { return false; }
++    // How much of these weights fits on the device next to everything else that is there, and their size.
++    virtual std::pair<size_t, size_t> weight_capacity(const DeviceMemoryRequest& request,
++                                                      const std::vector<ggml_tensor*>& tensors) const { return {0, 0}; }
++    // Whether these weights are there or being loaded.
++    virtual bool all_loaded(const std::vector<ggml_tensor*>& tensors) const { return true; }
++    // The missing ones of these weights, grouped by the buffers they are allocated in, with their sizes.
++    virtual std::vector<std::pair<std::vector<ggml_tensor*>, size_t>> missing_buffers(
++        const std::vector<ggml_tensor*>& tensors) const { return {}; }
++    // Evict from `evictable`, in this order, until `required` fits. Unlike ensure_compute_backend_capacity()
++    // it touches nothing else, and failing is normal.
++    virtual bool try_make_room(const DeviceMemoryRequest& request,
++                               const std::vector<ggml_tensor*>& required,
++                               const std::vector<std::vector<ggml_tensor*>>& evictable) { return false; }
++    // Whether the budget holds all of these weights at once next to the runtime buffers.
++    virtual bool budget_holds(const DeviceMemoryRequest& request,
++                              const std::vector<ggml_tensor*>& tensors) const { return false; }
+     virtual bool activate_prefetched_params(uintptr_t owner_id,
+                                             const std::vector<ggml_tensor*>& tensors) = 0;
+     virtual void clear_prefetched_params(uintptr_t owner_id)                          = 0;
+diff --git a/src/model/common/convrot_fusion.hpp b/src/model/common/convrot_fusion.hpp
+new file mode 100644
+index 0000000..59951c6
+--- /dev/null
++++ b/src/model/common/convrot_fusion.hpp
+@@ -0,0 +1,77 @@
++#ifndef __SD_MODEL_COMMON_CONVROT_FUSION_HPP__
++#define __SD_MODEL_COMMON_CONVROT_FUSION_HPP__
++
++#include "model/common/ggml_block.hpp"
++
++// Steps before and after the INT4-ConvRot matmuls that the HTP does on the way, so that the rows are not written to
++// memory and read again in between. Everything here returns nullptr if that is not possible: with other weights,
++// LoRAs or backends. The caller then builds the separate ops.
++namespace ConvRotFusion {
++
++    __STATIC_INLINE__ bool enabled(GGMLRunnerContext* ctx) {
++        static const bool on = sd_fast_kernel_enabled("LOCALDREAM_FAST_FUSE");
++        return on && ctx->backend != nullptr;
++    }
++
++    __STATIC_INLINE__ bool supported(GGMLRunnerContext* ctx, ggml_tensor* op) {
++        return ggml_backend_supports_op(ctx->backend, op);
++    }
++
++    // The result of a matmul in the layout for one other op that reads it.
++    __STATIC_INLINE__ ggml_tensor* packed(GGMLRunnerContext* ctx, ggml_tensor* a) {
++        if (!enabled(ctx) || !ggml_convrot_is_w4(a) || ggml_convrot_is_packed(a)) {
++            return nullptr;
++        }
++        auto out = ggml_mul_mat_convrot_packed(ctx->ggml_ctx, a);
++        return supported(ctx, out) ? out : nullptr;
++    }
++
++    // layer(x). If x is the result of ggml_norm_modulate(), the matmul does that, too. zero_shift: its shifts are zero.
++    __STATIC_INLINE__ ggml_tensor* linear(GGMLRunnerContext* ctx, const std::shared_ptr<Linear>& layer, ggml_tensor* x, bool zero_shift) {
++        if (!enabled(ctx) || x->op != GGML_OP_NORM_MODULATE) {
++            return nullptr;
++        }
++        auto out = layer->forward(ctx, x);
++        if (!ggml_mul_mat_convrot_fuse_norm(out, zero_shift) || !supported(ctx, out)) {
++            return nullptr;
++        }
++        return out;
++    }
++
++    // The same for up to three layers with the same input, as one op. Result: [out_features, tokens, layers].
++    __STATIC_INLINE__ ggml_tensor* linears(GGMLRunnerContext* ctx, const std::vector<std::shared_ptr<Linear>>& layers, ggml_tensor* x, bool zero_shift) {
++        std::vector<ggml_tensor*> parts;
++        for (const auto& layer : layers) {
++            auto part = linear(ctx, layer, x, zero_shift);
++            if (part == nullptr) {
++                return nullptr;
++            }
++            parts.push_back(part);
++        }
++        auto out = ggml_mul_mat_convrot_planes(ctx->ggml_ctx, parts.data(), static_cast<int>(parts.size()));
++        return out != nullptr && supported(ctx, out) ? out : nullptr;
++    }
++
++    // Attention of all tokens to all, but for the first causal_rows ones, which only see the ones up to themselves.
++    // projections: q, k and v from linears(), or from linear() for one weight with all three. theta: as in
++    // RMSNorm::try_forward_rope(). The result is packed, for a layer that takes_packed().
++    __STATIC_INLINE__ ggml_tensor* attention(GGMLRunnerContext* ctx, ggml_tensor* projections, const std::shared_ptr<RMSNorm>& q_norm,
++                                             const std::shared_ptr<RMSNorm>& k_norm, ggml_tensor* theta, int64_t causal_rows) {
++        constexpr int64_t head_dim = 128;  // a block of the packed layout
++        auto q_weight = q_norm->weight(ctx), k_weight = k_norm->weight(ctx);
++        if (projections == nullptr || !ctx->flash_attn_enabled || theta->type != GGML_TYPE_F32 || q_norm->get_eps() != k_norm->get_eps() ||
++            q_weight->type != GGML_TYPE_F32 || k_weight->type != GGML_TYPE_F32 ||
++            ggml_nelements(q_weight) != head_dim || ggml_nelements(k_weight) != head_dim) {
++            return nullptr;
++        }
++        auto qkv = ggml_mul_mat_convrot_qkv(ctx->ggml_ctx, projections, q_weight, k_weight, theta, q_norm->get_eps());
++        if (!supported(ctx, qkv)) {
++            return nullptr;
++        }
++        auto out = ggml_flash_attn_convrot(ctx->ggml_ctx, qkv, 1.0f / sqrtf(static_cast<float>(head_dim)), causal_rows);
++        return supported(ctx, out) ? out : nullptr;
++    }
++
++}  // namespace ConvRotFusion
++
++#endif  // __SD_MODEL_COMMON_CONVROT_FUSION_HPP__
+diff --git a/src/model/common/ggml_block.hpp b/src/model/common/ggml_block.hpp
+index 1f51dcd..4f6132e 100644
+--- a/src/model/common/ggml_block.hpp
++++ b/src/model/common/ggml_block.hpp
+@@ -190,6 +190,9 @@ protected:
+                             ggml_tensor* weight_scale, ggml_tensor* b, ggml_tensor* tail = nullptr) {
+         const bool convrot = w->flags & (GGML_TENSOR_FLAG_W4_CONVROT | GGML_TENSOR_FLAG_W8_CONVROT);
+         auto prepare_input = [&](ggml_tensor* input) {
++            if (ggml_convrot_is_packed(input)) {
++                return input;  // see takes_packed()
++            }
+             if (input->type != GGML_TYPE_F32) {
+                 if (convrot) {
+                     return ggml_cast(ctx->ggml_ctx, input, GGML_TYPE_F32);
+@@ -247,6 +250,12 @@ public:
+         force_prec_f32 = force_prec_f32_;
+     }
+ 
++    // Whether the input can be the result of ggml_mul_mat_convrot_packed(), if the backend supports that.
++    bool takes_packed(GGMLRunnerContext* ctx) {
++        return (params["weight"]->flags & GGML_TENSOR_FLAG_W4_CONVROT) && int8_convrot_group_size == 256 &&
++               ctx->weight_adapter == nullptr && ggml_ext_convrot_ignores_scale(params["weight"], scale);
++    }
++
+     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+         ggml_tensor* w            = params["weight"];
+         ggml_tensor* weight_scale = has_weight_scale ? params["weight_scale"] : nullptr;
+@@ -1006,12 +1015,18 @@ public:
+         return x;
+     }
+ 
++    float get_eps() const { return eps; }
++
+     ggml_tensor* try_forward_rope(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* theta, ggml_type type = GGML_TYPE_F32, bool fast = false) {
+         if (ctx->backend == nullptr) {
+             return nullptr;
+         }
+         ggml_tensor* w   = weight(ctx);
+-        ggml_tensor* out = ggml_qknorm_rope(ctx->ggml_ctx, x, w, theta, eps);
++        ggml_tensor* out = type == GGML_TYPE_F32 ? ggml_qknorm_rope(ctx->ggml_ctx, x, w, theta, eps)
++                                                 : ggml_qknorm_rope_typed(ctx->ggml_ctx, x, w, theta, eps, false, type);
++        if (fast) {
++            ggml_qknorm_rope_set_fast(out, true);
++        }
+         return ggml_backend_supports_op(ctx->backend, out) ? out : nullptr;
+     }
+ 
+@@ -1020,11 +1035,7 @@ public:
+         if (ctx->backend == nullptr) {
+             return nullptr;
+         }
+-        ggml_tensor* w = params["weight"];
+-        if (ctx->weight_adapter) {
+-            w = ctx->weight_adapter->patch_weight(ctx->ggml_ctx, ctx->backend, w, prefix + "weight");
+-        }
+-        ggml_tensor* out = ggml_qknorm_rope_ext(ctx->ggml_ctx, x, w, theta, eps, true, type);
++        ggml_tensor* out = ggml_qknorm_rope_typed(ctx->ggml_ctx, x, weight(ctx), theta, eps, true, type);
+         ggml_qknorm_rope_set_fast(out, fast);
+         return ggml_backend_supports_op(ctx->backend, out) ? out : nullptr;
+     }
+diff --git a/src/model/diffusion/anima.hpp b/src/model/diffusion/anima.hpp
+index efb5e92..08e2a0e 100644
+--- a/src/model/diffusion/anima.hpp
++++ b/src/model/diffusion/anima.hpp
+@@ -348,7 +348,7 @@ namespace Anima {
+     // GELU of a linear layer's output that nothing else reads. Goes into the ConvRot matmul when x is
+     // the direct result of one and the backend can do it, otherwise it is an op of its own.
+     __STATIC_INLINE__ ggml_tensor* linear_gelu(GGMLRunnerContext* ctx, ggml_tensor* x) {
+-        if (fast_kernels().gelu && ctx->backend != nullptr && x->op == GGML_OP_MUL_MAT_CONVROT) {
++        if (fast_kernels().gelu && ctx->backend != nullptr && ggml_convrot_is_w4(x)) {
+             ggml_mul_mat_convrot_set_gelu(x, true);
+             if (ggml_backend_supports_op(ctx->backend, x)) {
+                 return x;
+@@ -742,7 +742,7 @@ namespace Anima {
+             ggml_tensor* x     = ggml_new_tensor_4d(runner_ctx.ggml_ctx, GGML_TYPE_F32, head_dim, 1, 1, 1);
+             ggml_tensor* w     = ggml_new_tensor_1d(runner_ctx.ggml_ctx, GGML_TYPE_F32, head_dim);
+             ggml_tensor* theta = ggml_new_tensor_4d(runner_ctx.ggml_ctx, GGML_TYPE_F32, 2, 2, head_dim / 2, 1);
+-            ggml_tensor* out   = ggml_qknorm_rope_ext(runner_ctx.ggml_ctx, x, w, theta, 1e-6f, true, GGML_TYPE_F16);
++            ggml_tensor* out   = ggml_qknorm_rope_typed(runner_ctx.ggml_ctx, x, w, theta, 1e-6f, true, GGML_TYPE_F16);
+             return ggml_backend_supports_op(runner_ctx.backend, out);
+         }
+ 
+diff --git a/src/model/diffusion/dit.hpp b/src/model/diffusion/dit.hpp
+index c709b8a..b43bfe7 100644
+--- a/src/model/diffusion/dit.hpp
++++ b/src/model/diffusion/dit.hpp
+@@ -21,6 +21,11 @@ namespace DiT {
+ 
+         GGML_ASSERT(h * ph == H && w * pw == W);
+ 
++        if (ph == 1 && pw == 1) {  // only a transpose
++            x = ggml_reshape_3d(ctx, x, w * h, C, N);                 // [N, C, h*w]
++            return ggml_cont(ctx, ggml_permute(ctx, x, 1, 0, 2, 3));  // [N, h*w, C]
++        }
++
+         x = ggml_reshape_4d(ctx, x, pw, w, ph, h * C * N);     // [N*C*h, ph, w, pw]
+         x = ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));  // [N*C*h, w, ph, pw]
+         x = ggml_reshape_4d(ctx, x, pw * ph, w * h, C, N);     // [N, C, h*w, ph*pw]
+@@ -50,6 +55,11 @@ namespace DiT {
+ 
+         GGML_ASSERT(C * ph * pw == x->ne[0]);
+ 
++        if (ph == 1 && pw == 1) {  // only a transpose
++            x = ggml_cont(ctx, ggml_permute(ctx, ggml_is_contiguous(x) ? x : ggml_cont(ctx, x), 1, 0, 2, 3));  // [N, C, h*w]
++            return ggml_reshape_4d(ctx, x, W, H, C, N);
++        }
++
+         if (patch_last) {
+             x = ggml_reshape_4d(ctx, x, pw * ph, C, w * h, N);     // [N, h*w, C, ph*pw]
+             x = ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));  // [N, C, h*w, ph*pw]
+diff --git a/src/model/diffusion/qwen_image_2_1.hpp b/src/model/diffusion/qwen_image_2_1.hpp
+index a45285e..9efa094 100644
+--- a/src/model/diffusion/qwen_image_2_1.hpp
++++ b/src/model/diffusion/qwen_image_2_1.hpp
+@@ -1,6 +1,7 @@
+ #ifndef __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_H__
+ #define __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_H__
+ 
++#include "model/common/convrot_fusion.hpp"
+ #include "model/diffusion/qwen_image.hpp"
+ 
+ namespace Qwen {
+@@ -184,13 +185,28 @@ namespace Qwen {
+                              const std::vector<QwenImage21Segment>& segments,
+                              const std::vector<ggml_tensor*>& masks) {
+             int64_t heads = x->ne[0] / dim_head;
+-            auto project  = [&](const char* name) {
+-                auto h = std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, x);
++            auto layer    = [&](const char* name) { return std::dynamic_pointer_cast<Linear>(blocks[name]); };
++            // The shifts of this model are always zero.
++            auto fused    = ConvRotFusion::linears(ctx, {layer("to_q"), layer("to_k"), layer("to_v")}, x, true);
++            // Text followed by one image that sees everything
++            if (fused != nullptr && fast_kernels_21().attn && fast_kernels_21().qknorm && dim_head == 128 && segments.size() == 2 &&
++                segments[0].image_index < 0 && segments[0].start == 0 && segments[1].image_index >= 0 && masks[1] == nullptr &&
++                segments[1].end == x->ne[1] && layer("to_out.0")->takes_packed(ctx)) {
++                auto out = ConvRotFusion::attention(ctx, fused, std::dynamic_pointer_cast<RMSNorm>(blocks["norm_q"]),
++                                                    std::dynamic_pointer_cast<RMSNorm>(blocks["norm_k"]), pe, segments[0].end);
++                if (out != nullptr) {
++                    return layer("to_out.0")->forward(ctx, out);
++                }
++            }
++            auto project  = [&](const char* name, int64_t plane) {
++                auto h = fused != nullptr ? ggml_view_3d(ctx->ggml_ctx, fused, fused->ne[0], x->ne[1], x->ne[2],
++                                                         fused->nb[1], fused->nb[2], plane * fused->nb[2])
++                                          : layer(name)->forward(ctx, x);
+                 return ggml_reshape_4d(ctx->ggml_ctx, h, dim_head, heads, x->ne[1], x->ne[2]);
+             };
+-            auto q              = project("to_q");
+-            auto k              = project("to_k");
+-            auto v              = project("to_v");
++            auto q              = project("to_q", 0);
++            auto k              = project("to_k", 1);
++            auto v              = project("to_v", 2);
+             auto q_norm         = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_q"]);
+             auto k_norm         = std::dynamic_pointer_cast<RMSNorm>(blocks["norm_k"]);
+             const bool fast_norm = fast_kernels_21().qknorm;
+@@ -202,6 +218,25 @@ namespace Qwen {
+             ggml_tensor* result = x;
+             bool use_set_rows   = ctx->backend != nullptr;
+             std::vector<ggml_tensor*> outputs;
++            // Text followed by one image: the image pass also computes the few text rows, so that its output
++            // is the whole result, and the text pass then overwrites them. That costs less than copying the
++            // image rows into place.
++            if (fast_kernels_21().attn && use_set_rows && ctx->flash_attn_enabled && segments.size() == 2 &&
++                segments[0].image_index < 0 && segments[1].image_index >= 0 && masks[1] == nullptr &&
++                segments[1].end == x->ne[1] && segments[0].end * 8 <= x->ne[1] && x->ne[2] == 1) {
++                const auto& text = segments[0];
++                auto all = ggml_ext_attention_ext(ctx->ggml_ctx, ctx->backend, q, k, v, heads, nullptr, true, true, 1.0f, true);
++                auto out = ggml_ext_attention_ext(ctx->ggml_ctx, ctx->backend,
++                                                  ggml_ext_slice(ctx->ggml_ctx, q, 1, 0, text.end),
++                                                  ggml_ext_slice(ctx->ggml_ctx, k, 1, 0, text.end),
++                                                  ggml_ext_slice(ctx->ggml_ctx, v, 2, 0, text.end),
++                                                  heads, masks[0], true, true);
++                auto indices = ggml_ext_slice(ctx->ggml_ctx, token_indices, 0, 0, text.end, false);
++                auto updated = ggml_set_rows(ctx->ggml_ctx, all, out, indices);
++                if (ggml_is_contiguous(all) && ggml_backend_supports_op(ctx->backend, updated)) {
++                    return std::dynamic_pointer_cast<Linear>(blocks["to_out.0"])->forward(ctx, updated);
++                }
++            }
+             for (size_t i = 0; i < segments.size(); ++i) {
+                 const auto& segment = segments[i];
+                 // The fast attention kernel reads views; the other one needs copies.
+@@ -215,7 +250,9 @@ namespace Qwen {
+                 auto out            = ggml_ext_attention_ext(ctx->ggml_ctx, ctx->backend, sq, sk, sv, heads, masks[i], true, ctx->flash_attn_enabled, 1.0f, fast);
+                 outputs.push_back(out);
+                 if (use_set_rows) {
+-                    auto indices = ggml_ext_slice(ctx->ggml_ctx, token_indices, 0, segment.start, segment.end);
++                    // A view: the HTP cannot copy integers, and one node on the CPU splits the whole block into
++                    // three graphs with a round trip to the CPU between them.
++                    auto indices = ggml_ext_slice(ctx->ggml_ctx, token_indices, 0, segment.start, segment.end, false);
+                     auto updated = ggml_set_rows(ctx->ggml_ctx, result, out, indices);
+                     if (ggml_backend_supports_op(ctx->backend, updated)) {
+                         result = updated;
+@@ -321,6 +358,16 @@ namespace Qwen {
+             auto rows = ggml_ext_chunk(ctx->ggml_ctx, params, 2, 1);
+             auto gate_target = ggml_tanh(ctx->ggml_ctx, rows[0]);
+             auto gate_prefix = ggml_tanh(ctx->ggml_ctx, rows[1]);
++            if (base->ne[2] * base->ne[3] == 1) {
++                if (auto packed = ConvRotFusion::packed(ctx, branch)) {
++                    auto out = prefix_length == 0
++                                   ? ggml_gated_residual(ctx->ggml_ctx, base, packed, gate_target, base->ne[1], nullptr)
++                                   : ggml_gated_residual(ctx->ggml_ctx, base, packed, gate_prefix, prefix_length, gate_target);
++                    if (ConvRotFusion::supported(ctx, out)) {
++                        return out;
++                    }
++                }
++            }
+             auto out = prefix_length == 0
+                            ? ggml_gated_residual(ctx->ggml_ctx, base, branch, gate_target,
+                                                  base->ne[1], nullptr)
+@@ -350,12 +397,19 @@ namespace Qwen {
+             ggml_tensor* gate = nullptr;
+             auto fused = blocks.find("img_mlp.gate_up");
+             if (fused != blocks.end()) {
+-                auto gate_up = std::dynamic_pointer_cast<Linear>(fused->second)->forward(ctx, h);
+-                h            = nullptr;
+-                if (fast_kernels_21().swiglu && ctx->backend != nullptr && gate_up->op == GGML_OP_MUL_MAT_CONVROT) {
++                auto layer   = std::dynamic_pointer_cast<Linear>(fused->second);
++                auto gate_up = fast_kernels_21().swiglu ? ConvRotFusion::linear(ctx, layer, h, true) : nullptr;
++                if (gate_up == nullptr) {
++                    gate_up = layer->forward(ctx, h);
++                }
++                h = nullptr;
++                if (fast_kernels_21().swiglu && ctx->backend != nullptr && ggml_convrot_is_w4(gate_up)) {
+                     h = ggml_mul_mat_convrot_swiglu(ctx->ggml_ctx, gate_up);
+                     if (!ggml_backend_supports_op(ctx->backend, h)) {
+                         h = nullptr;
++                    } else if (std::dynamic_pointer_cast<Linear>(blocks["img_mlp.out"])->takes_packed(ctx)) {
++                        auto packed = ConvRotFusion::packed(ctx, h);
++                        h           = packed != nullptr ? packed : h;
+                     }
+                 }
+                 if (h == nullptr) {
+@@ -395,16 +449,13 @@ namespace Qwen {
+ 
+         ggml_tensor* forward(GGMLRunnerContext* ctx,
+                              ggml_tensor* x,
+-                             ggml_tensor* timestep,
++                             ggml_tensor* time,
+                              ggml_tensor* context,
+                              const std::vector<ggml_tensor*>& refs,
+                              ggml_tensor* pe,
+                              ggml_tensor* token_indices,
+                              const QwenImage21Layout& layout,
+                              const std::vector<ggml_tensor*>& masks) {
+-            auto time = ggml_concat(ctx->ggml_ctx, timestep, ggml_ext_zeros_like(ctx->ggml_ctx, timestep), 0);
+-            // Runtime flow timesteps already use the [0, 1000] scale.
+-            time               = ggml_ext_timestep_embedding(ctx->ggml_ctx, time, 256, 10000, 1.f);
+             time               = std::dynamic_pointer_cast<TimestepEmbedding>(blocks["time_text_embed.timestep_embedder"])->forward(ctx, time);
+             time               = ggml_silu(ctx->ggml_ctx, time);
+             auto modulation    = std::dynamic_pointer_cast<Linear>(blocks["modulation.1"])->forward(ctx, time);
+@@ -446,9 +497,12 @@ namespace Qwen {
+     };
+ 
+     struct QwenImage21Runner : public DiffusionModelRunner {
++        static constexpr int TIME_DIM = 256;
++
+         QwenImage21Config config;
+         QwenImage21Model model;
+         std::vector<float> pe_data;
++        std::vector<float> time_data;
+         std::vector<int32_t> token_indices_data;
+         std::vector<sd::Tensor<float>> mask_data;
+ 
+@@ -494,6 +548,19 @@ namespace Qwen {
+                 return {};
+             }
+             pe_data = Rope::embed_nd(layout.positions, 1, 10000.f, config.axes_dim);
++            // The embedding of the timestep and of 0, which the condition tokens use, as
++            // ggml_timestep_embedding() computes it. That op runs on the CPU, and a single one makes the
++            // graph need a backend scheduler. Runtime flow timesteps already use the [0, 1000] scale.
++            const float timesteps[2] = {inputs.timesteps->values()[0], 0.f};
++            constexpr int time_half  = TIME_DIM / 2;
++            time_data.resize(2 * TIME_DIM);
++            for (int i = 0; i < 2; ++i) {
++                for (int64_t j = 0; j < time_half; ++j) {
++                    const float arg                         = timesteps[i] * expf(-logf(10000) * j / time_half);
++                    time_data[i * TIME_DIM + j]             = cosf(arg);
++                    time_data[i * TIME_DIM + j + time_half] = sinf(arg);
++                }
++            }
+             token_indices_data.resize(layout.positions.size());
+             for (size_t i = 0; i < token_indices_data.size(); ++i) {
+                 token_indices_data[i] = static_cast<int32_t>(i);
+@@ -515,6 +582,8 @@ namespace Qwen {
+                 auto graph = new_graph_custom(QWEN_IMAGE_GRAPH_SIZE * 2);
+                 auto pe    = ggml_new_tensor_4d(compute_ctx, GGML_TYPE_F32, 2, 2, config.head_dim / 2, layout.positions.size());
+                 set_backend_tensor_data(pe, pe_data.data());
++                auto time = ggml_new_tensor_2d(compute_ctx, GGML_TYPE_F32, TIME_DIM, 2);
++                set_backend_tensor_data(time, time_data.data());
+                 auto token_indices = ggml_new_tensor_1d(compute_ctx, GGML_TYPE_I32, token_indices_data.size());
+                 set_backend_tensor_data(token_indices, token_indices_data.data());
+                 std::vector<ggml_tensor*> masks, ref_inputs;
+@@ -525,7 +594,7 @@ namespace Qwen {
+                     ref_inputs.push_back(make_input(ref));
+                 }
+                 auto ctx = get_context();
+-                auto out = model.forward(&ctx, make_input(x), make_input(*inputs.timesteps), make_input(context),
++                auto out = model.forward(&ctx, make_input(x), time, make_input(context),
+                                          ref_inputs, pe, token_indices, layout, masks);
+                 ggml_build_forward_expand(graph, out);
+                 return graph;
+diff --git a/src/model/vae/auto_encoder_kl.hpp b/src/model/vae/auto_encoder_kl.hpp
+index 390cc48..ae7d547 100644
+--- a/src/model/vae/auto_encoder_kl.hpp
++++ b/src/model/vae/auto_encoder_kl.hpp
+@@ -748,6 +748,8 @@ struct AutoEncoderKL : public VAE {
+         }
+     }
+ 
++    bool has_single_decode_graph() const override { return true; }
++
+     std::string get_desc() override {
+         return "vae";
+     }
+diff --git a/src/model/vae/vae.hpp b/src/model/vae/vae.hpp
+index b3a239f..15e083b 100644
+--- a/src/model/vae/vae.hpp
++++ b/src/model/vae/vae.hpp
+@@ -263,6 +263,38 @@ public:
+         return std::move(output);
+     }
+ 
++    // Another decode follows if one fails: keep the weights loaded for it.
++    bool retries_failed_decode = false;
++
++    // The size of the fewest tiles of at most max_tile that cover size with an overlap of min_overlap.
++    static int fewest_tiles_size(int64_t size, int max_tile, int min_overlap) {
++        for (int64_t tiles = 1;; ++tiles) {
++            const int64_t tile = (size + (tiles - 1) * min_overlap + tiles - 1) / tiles;
++            if (tile <= max_tile) {
++                return static_cast<int>(tile);
++            }
++        }
++    }
++
++    // Whether _compute() decodes with a single graph whose shape follows from its input alone.
++    virtual bool has_single_decode_graph() const { return false; }
++
++    // The weights that decoding x needs, or nothing if a decode cannot be planned.
++    std::vector<ggml_tensor*> decode_params(int n_threads, const sd::Tensor<float>& x, const sd_tiling_params_t& tiling_params) {
++        if (!has_single_decode_graph() || x.dim() != 4) {
++            return {};
++        }
++        sd::Tensor<float> input = x;
++        if (tiling_params.enabled) {
++            float tile_overlap;
++            int tile_size_x, tile_size_y;
++            get_tile_sizes(tile_size_x, tile_size_y, tile_overlap, tiling_params, input.shape()[0], input.shape()[1]);
++            input = sd::ops::slice(input, 0, 0, std::min<int64_t>(tile_size_x, input.shape()[0]));
++            input = sd::ops::slice(input, 1, 0, std::min<int64_t>(tile_size_y, input.shape()[1]));
++        }
++        return collect_graph_params([&] { _compute(n_threads, input, true); });
++    }
++
+     virtual sd::Tensor<float> decode(int n_threads,
+                                      const sd::Tensor<float>& x,
+                                      sd_tiling_params_t tiling_params,
+@@ -306,7 +338,9 @@ public:
+                                                   tiling_params);
+         }
+ 
+-        runner_end();
++        if (!output.empty() || !retries_failed_decode) {
++            runner_end();
++        }
+ 
+         if (output.empty()) {
+             LOG_ERROR("vae decode compute failed");
+diff --git a/src/model/vae/wan_vae.hpp b/src/model/vae/wan_vae.hpp
+index be2c359..67e0fe4 100644
+--- a/src/model/vae/wan_vae.hpp
++++ b/src/model/vae/wan_vae.hpp
+@@ -158,6 +158,7 @@ namespace WAN {
+                 // Keep the temporal cache at the precision consumed by HMX.
+                 ggml_tensor* out = ggml_rms_norm_mul_silu_ext(ctx->ggml_ctx, x, w, 3, 1e-12f,
+                                                               conv3d ? GGML_TYPE_F16 : x->type);
++                ggml_rms_norm_mul_silu_set_fast(out, fast_rms_silu());
+                 if (ggml_backend_supports_op(ctx->backend, out)) {
+                     return out;
+                 }
+@@ -1368,6 +1369,8 @@ namespace WAN {
+             ae.init(params_ctx, tensor_storage_map, prefix);
+         }
+ 
++        bool has_single_decode_graph() const override { return true; }
++
+         std::string get_desc() override {
+             return "wan_vae";
+         }
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+index a3ee7e3..69d2e26 100644
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -17,6 +17,7 @@
+ #include <unordered_map>
+ #include <vector>
+ 
++#include "core/range_reader.h"
+ #include "core/util.h"
+ #include "model_io/gguf_io.h"
+ #include "model_io/safetensors_io.h"
+@@ -972,10 +973,56 @@ static bool can_set_tensors_in_parallel(const ggml_tensor* tensor) {
+     return enabled && device != nullptr && strncmp(ggml_backend_dev_name(device), "HTP", 3) == 0;
+ }
+ 
++// Part of a tensor that one loader thread reads and writes. A model has a few tensors that are as large
++// as all others of their block together: giving each tensor to one thread leaves the others idle.
++struct LoadItem {
++    size_t tensor    = 0;        // index into the tensors to process
++    ggml_tensor* dst = nullptr;  // set if the destination is already known
++    size_t offset    = 0;
++    size_t size      = 0;  // 0: the whole tensor
++};
++
++static constexpr size_t MIN_SPLIT_TENSOR_BYTES = 4 * 1024 * 1024;
++static constexpr size_t LOAD_PART_BYTES        = 1024 * 1024;
++
++using hexagon_part_size_fn = size_t (*)(ggml_tensor*);
++using hexagon_set_part_fn  = void (*)(ggml_tensor*, const void*, size_t, size_t);
++
++static void* hexagon_buffer_proc(const ggml_tensor* tensor, const char* name) {
++    ggml_backend_dev_t device = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
++    return device == nullptr ? nullptr : ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(device), name);
++}
++
++// Bytes per part, or 0 if one thread has to load the tensor.
++static size_t load_part_bytes(const TensorStorage& source, ggml_tensor* dst) {
++    if (dst->data == nullptr || dst->buffer == nullptr || source.type != dst->type || source.is_f64 || source.is_i64 ||
++        source.nbytes_to_read() != ggml_nbytes(dst) || !ggml_is_contiguous(dst)) {
++        return 0;
++    }
++    if (ggml_backend_buffer_is_host(dst->buffer)) {
++        return LOAD_PART_BYTES;
++    }
++    if (!can_set_tensors_in_parallel(dst)) {
++        return 0;
++    }
++    const auto part_size = reinterpret_cast<hexagon_part_size_fn>(
++        hexagon_buffer_proc(dst, "ggml_backend_hexagon_set_tensor_part_size"));
++    const size_t unit = part_size != nullptr ? part_size(dst) : 0;
++    return unit == 0 ? 0 : std::max<size_t>(1, LOAD_PART_BYTES / unit) * unit;
++}
++
++// Threads for tensors that are split into parts: more than the compute threads, the parts even out the
++// different speeds of the cores. Threads that read past the page cache mostly wait for the storage.
++static int split_load_threads(int n_threads, bool direct) {
++    const int cores = static_cast<int>(std::thread::hardware_concurrency());
++    return std::max(n_threads, direct ? std::min(cores, 8) : std::min(cores - 3, 6));
++}
++
+ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                                bool enable_mmap,
+                                const std::set<std::string>* target_tensor_names,
+-                               bool log_progress) {
++                               bool log_progress,
++                               bool uncached) {
+     if (!validate_sources(target_tensor_names)) {
+         return false;
+     }
+@@ -1046,14 +1093,48 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+ 
+         std::shared_ptr<MmapWrapper> mmapped = fdata.mmapped;
+ 
+-        int n_threads = is_zip ? 1 : std::min(num_threads_to_use, (int)tensors_to_process.size());
++        std::atomic<bool> failed(false);
++        std::vector<LoadItem> items;
++        items.reserve(tensors_to_process.size());
++        const bool may_split = !is_zip && !mmapped && sd_fast_kernel_enabled("LOCALDREAM_FAST_LOAD");
++        bool split           = false;
++        for (size_t i = 0; i < tensors_to_process.size(); ++i) {
++            const TensorStorage& source = *tensors_to_process[i];
++            LoadItem item;
++            item.tensor = i;
++            if (may_split && static_cast<size_t>(source.nbytes_to_read()) >= MIN_SPLIT_TENSOR_BYTES) {
++                if (!on_new_tensor_cb(source, &item.dst)) {
++                    LOG_WARN("process tensor failed: '%s'", source.name.c_str());
++                    failed = true;
++                    break;
++                }
++                if (item.dst == nullptr) {
++                    continue;
++                }
++                if (const size_t part = load_part_bytes(source, item.dst); part > 0) {
++                    const size_t total = ggml_nbytes(item.dst);
++                    for (item.offset = 0; item.offset < total; item.offset += part) {
++                        item.size = std::min(part, total - item.offset);
++                        items.push_back(item);
++                    }
++                    split = true;
++                    continue;
++                }
++            }
++            items.push_back(item);
++        }
++
++        std::unique_ptr<sd::RangeReader> reader;
++        if (split) {
++            reader = std::make_unique<sd::RangeReader>(file_path, uncached);
++        }
++        int n_threads = is_zip ? 1 : std::min(split ? split_load_threads(num_threads_to_use, reader->direct()) : num_threads_to_use, (int)items.size());
+         if (n_threads < 1) {
+             n_threads = 1;
+         }
+         last_n_threads = n_threads;
+ 
+         std::atomic<size_t> tensor_idx(0);
+-        std::atomic<bool> failed(false);
+         std::vector<std::thread> workers;
+         std::mutex backend_tensor_set_mutex;
+         std::mutex done_mutex;
+@@ -1098,16 +1179,50 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                 while (true) {
+                     int64_t t0, t1;
+                     size_t idx = tensor_idx.fetch_add(1);
+-                    if (idx >= tensors_to_process.size() || failed) {
++                    if (idx >= items.size() || failed) {
+                         break;
+                     }
+ 
+-                    const TensorStorage& tensor_storage = *tensors_to_process[idx];
+-                    ggml_tensor* dst_tensor             = nullptr;
++                    const LoadItem& item                = items[idx];
++                    const TensorStorage& tensor_storage = *tensors_to_process[item.tensor];
++                    ggml_tensor* dst_tensor             = item.dst;
+ 
+                     t0 = ggml_time_ms();
+ 
+-                    if (!on_new_tensor_cb(tensor_storage, &dst_tensor)) {
++                    if (item.size > 0) {
++                        const bool host     = ggml_backend_buffer_is_host(dst_tensor->buffer);
++                        const auto offset   = tensor_storage.offset + item.offset;
++                        const uint8_t* part = nullptr;
++                        if (!host && reader->valid()) {
++                            part = reader->read(read_buffer, offset, item.size);
++                        } else {
++                            uint8_t* dst = static_cast<uint8_t*>(dst_tensor->data) + item.offset;
++                            if (!host) {
++                                read_buffer.resize(std::max(read_buffer.size(), item.size));
++                                dst = read_buffer.data();
++                            }
++                            file.seekg(offset);
++                            file.read(reinterpret_cast<char*>(dst), item.size);
++                            part = file ? dst : nullptr;
++                        }
++                        if (part == nullptr) {
++                            LOG_ERROR("read tensor data failed: '%s'", file_path.c_str());
++                            failed = true;
++                            break;
++                        }
++                        t1 = ggml_time_ms();
++                        read_time_ms.fetch_add(t1 - t0);
++                        if (!host) {
++                            const auto set_part = reinterpret_cast<hexagon_set_part_fn>(
++                                hexagon_buffer_proc(dst_tensor, "ggml_backend_hexagon_set_tensor_part"));
++                            set_part(dst_tensor, part, item.offset, item.size);
++                            copy_to_backend_time_ms.fetch_add(ggml_time_ms() - t1);
++                        }
++                        bytes_processed.fetch_add(item.size);
++                        continue;
++                    }
++
++                    if (dst_tensor == nullptr && !on_new_tensor_cb(tensor_storage, &dst_tensor)) {
+                         LOG_WARN("process tensor failed: '%s'", tensor_storage.name.c_str());
+                         failed = true;
+                         break;
+@@ -1276,10 +1391,10 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+ 
+         while (true) {
+             size_t current_idx = tensor_idx.load();
+-            if (current_idx >= tensors_to_process.size() || failed) {
++            if (current_idx >= items.size() || failed) {
+                 break;
+             }
+-            size_t curr_num       = total_tensors_processed + current_idx;
++            size_t curr_num       = total_tensors_processed + current_idx * tensors_to_process.size() / items.size();
+             float elapsed_seconds = (ggml_time_ms() - t_start) / 1000.0f;
+             if (log_progress && total_tensors_to_process > 0) {
+                 pretty_bytes_progress(static_cast<int>(curr_num),
+diff --git a/src/model_loader.h b/src/model_loader.h
+index 57b60fd..8907014 100644
+--- a/src/model_loader.h
++++ b/src/model_loader.h
+@@ -137,7 +137,8 @@ public:
+     bool load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                       bool use_mmap                                    = false,
+                       const std::set<std::string>* target_tensor_names = nullptr,
+-                      bool log_progress                                = true);
++                      bool log_progress                                = true,
++                      bool uncached                                    = false);  // will not be read again soon
+     bool load_tensors(std::map<std::string, ggml_tensor*>& tensors,
+                       std::set<std::string> ignore_tensors = {},
+                       bool use_mmap                        = false);
+diff --git a/src/model_manager.cpp b/src/model_manager.cpp
+index 29b9cf8..04e5268 100644
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -107,6 +107,7 @@ void ModelManager::set_common_ignore_tensors(std::set<std::string> ignore_tensor
+ }
+ 
+ bool ModelManager::prepare_lora_sources(std::vector<LoraSpec>& loras) {
++    finish_background_load();
+     ModelLoader candidate = model_loader_;
+     std::vector<LoraSpec> resolved;
+     std::set<ModelLoader::FileId> sources;
+@@ -134,6 +135,7 @@ bool ModelManager::prepare_lora_sources(std::vector<LoraSpec>& loras) {
+ }
+ 
+ bool ModelManager::set_loras(std::vector<LoraSpec> loras, SDVersion version) {
++    finish_background_load();
+     if (std::any_of(loras.begin(), loras.end(), [](const LoraSpec& spec) { return spec.file_id == 0; }) &&
+         !prepare_lora_sources(loras))
+         return false;
+@@ -220,6 +222,7 @@ bool ModelManager::register_param_tensors(ModelComponent component,
+                                           const std::map<ggml_tensor*, enum ggml_op>* tensor_ops,
+                                           ModelLoader::FileId source_file,
+                                           SDVersion source_version) {
++    finish_background_load();
+     if (component == ModelComponent::Count) {
+         LOG_ERROR("model manager tensor component is invalid");
+         return false;
+@@ -303,6 +306,7 @@ bool ModelManager::unregister_param_tensors(const std::vector<ggml_tensor*>& ten
+ 
+ bool ModelManager::unregister_tensor_states(const std::unordered_set<TensorState*>& target_states,
+                                             size_t* registered_tensor_size) {
++    finish_background_load();
+     size_t released_size = 0;
+     for (auto& state : tensor_states_) {
+         if (state == nullptr || target_states.count(state.get()) == 0) {
+@@ -395,6 +399,7 @@ bool ModelManager::unregister_tensor_states(const std::unordered_set<TensorState
+ }
+ 
+ bool ModelManager::load_all_params_eagerly() {
++    finish_background_load();
+     std::vector<TensorState*> all_states;
+     all_states.reserve(tensor_states_.size());
+     for (const auto& s : tensor_states_) {
+@@ -438,6 +443,7 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
+             need_load.push_back(state);
+         }
+     }
++    map_lookup_params(need_load);
+     if (!parked_blocks_.empty() && !need_load.empty()) {
+         unpark_params(need_load);
+         need_load.erase(std::remove_if(need_load.begin(), need_load.end(), [](const TensorState* state) {
+@@ -448,6 +454,7 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
+     if (need_load.empty()) {
+         return true;
+     }
++    finish_background_load();  // two loads at the same time only slow each other down
+ 
+     std::vector<ParamsStorageBlock*> created_storage_blocks;
+     if (!mmap_params(need_load, created_storage_blocks)) {
+@@ -468,10 +475,12 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
+         }
+     }
+ 
++    const int64_t alloc_start_ms = ggml_time_ms();
+     // Allocate and register buffers on the graph thread. Only file I/O and
+     // packing into the next segment's private buffers overlap device execution.
+-    if (!alloc_params_buffers(need_alloc, created_storage_blocks) ||
+-        (!prefetch && !load_tensors(need_load))) {
++    const bool allocated        = alloc_params_buffers(need_alloc, created_storage_blocks);
++    const int64_t load_start_ms = ggml_time_ms();
++    if (!allocated || (!prefetch && !load_tensors(need_load))) {
+         for (ParamsStorageBlock* block : created_storage_blocks) {
+             if (block != nullptr) {
+                 free_params_storage_block(*block);
+@@ -849,6 +858,31 @@ bool ModelManager::can_mmap_storage(const TensorState& state) const {
+            backend_supports_host_buffer(state.compute_backend);
+ }
+ 
++// The buffers alloc_params_buffers() makes for these tensors.
++std::vector<std::pair<std::vector<ModelManager::TensorState*>, size_t>> ModelManager::split_into_buffers(
++    ggml_backend_buffer_type_t params_buft,
++    const std::vector<TensorState*>& states) {
++    size_t alignment = ggml_backend_buft_get_alignment(params_buft);
++    size_t max_size  = ggml_backend_buft_get_max_size(params_buft);
++    if (!ggml_backend_buft_is_host(params_buft) &&
++        (max_size == 0 || max_size > MAX_RESIDENCY_BLOCK_BYTES)) {
++        max_size = MAX_RESIDENCY_BLOCK_BYTES;
++    }
++
++    std::vector<std::pair<std::vector<TensorState*>, size_t>> chunks;
++    for (TensorState* state : states) {
++        const size_t tensor_size = GGML_PAD(ggml_backend_buft_get_alloc_size(params_buft, state->tensor), alignment);
++        // Some backends, e.g. Vulkan, report a preferred chunk size here rather than a
++        // hard per-tensor allocation limit. Oversized tensors are allocated alone.
++        if (chunks.empty() || (max_size > 0 && chunks.back().second + tensor_size > max_size)) {
++            chunks.emplace_back();
++        }
++        chunks.back().first.push_back(state);
++        chunks.back().second += tensor_size;
++    }
++    return chunks;
++}
++
+ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
+                                         std::vector<ParamsStorageBlock*>& created_storage_blocks) {
+     std::map<std::pair<ggml_backend_buffer_type_t, int>, std::vector<TensorState*>> states_by_buffer_type;
+@@ -866,13 +900,6 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
+     for (const auto& pair : states_by_buffer_type) {
+         ggml_backend_buffer_type_t params_buft  = pair.first.first;
+         const std::vector<TensorState*>& states = pair.second;
+-        size_t alignment                        = ggml_backend_buft_get_alignment(params_buft);
+-        size_t max_size                         = ggml_backend_buft_get_max_size(params_buft);
+-        if (!ggml_backend_buft_is_host(params_buft) &&
+-            (max_size == 0 || max_size > MAX_RESIDENCY_BLOCK_BYTES)) {
+-            max_size = MAX_RESIDENCY_BLOCK_BYTES;
+-        }
+-
+         auto alloc_chunk = [&](const std::vector<TensorState*>& chunk, size_t chunk_size) -> bool {
+             if (chunk.empty() || chunk_size == 0) {
+                 return true;
+@@ -922,33 +949,18 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
+             return true;
+         };
+ 
+-        std::vector<TensorState*> chunk;
+-        size_t chunk_size = 0;
+-        for (TensorState* state : states) {
+-            ggml_tensor* tensor = state->tensor;
+-            size_t tensor_size  = GGML_PAD(ggml_backend_buft_get_alloc_size(params_buft, tensor), alignment);
+-            // Some backends, e.g. Vulkan, report a preferred chunk size here rather than a
+-            // hard per-tensor allocation limit. Oversized tensors are allocated alone.
+-            if (!chunk.empty() && max_size > 0 && chunk_size + tensor_size > max_size) {
+-                if (!alloc_chunk(chunk, chunk_size)) {
+-                    return false;
+-                }
+-                chunk.clear();
+-                chunk_size = 0;
++        for (const auto& chunk : split_into_buffers(params_buft, states)) {
++            if (!alloc_chunk(chunk.first, chunk.second)) {
++                return false;
+             }
+-            chunk.push_back(state);
+-            chunk_size += tensor_size;
+-        }
+-
+-        if (!alloc_chunk(chunk, chunk_size)) {
+-            return false;
+         }
+     }
+ 
+     return true;
+ }
+ 
+-bool ModelManager::load_tensors(const std::vector<TensorState*>& states) {
++// Fills tensors that have their memory. Runs on the loader thread too, so it leaves the states alone.
++bool ModelManager::load_tensors(const std::vector<TensorState*>& states, bool log_progress, bool uncached) {
+     using ReadGroup = std::pair<ModelLoader::FileId, SDVersion>;
+     using ReadBatch = std::map<std::string, std::vector<TensorState*>>;
+     std::map<ReadGroup, std::vector<ReadBatch>> groups;
+@@ -985,7 +997,7 @@ bool ModelManager::load_tensors(const std::vector<TensorState*>& states) {
+                 return true;
+             };
+             const auto file = group.first.first;
+-            bool success    = file == 0 ? model_loader_.load_tensors(callback, enable_mmap_, &names)
++            bool success    = file == 0 ? model_loader_.load_tensors(callback, enable_mmap_, &names, log_progress, uncached)
+                                         : model_loader_.load_file_tensors(file, group.first.second, callback, names, enable_mmap_);
+             if (!success || loaded != names)
+                 return false;
+@@ -1117,6 +1129,7 @@ void ModelManager::release_compute_staging_blocks(bool force,
+ 
+ void ModelManager::free_params_storage_block(ParamsStorageBlock& block) {
+     if (block.buffer != nullptr) {
++        remember_weight_layouts(block);
+         ggml_backend_buffer_free(block.buffer);
+         block.buffer = nullptr;
+     }
+@@ -1131,7 +1144,9 @@ void ModelManager::free_params_storage_block(ParamsStorageBlock& block) {
+         state->tensor->data   = nullptr;
+         state->tensor->extra  = nullptr;
+ 
++        state->reserve_ticket           = 0;
+         state->loaded_to_params_backend = false;
++        state->mapped_from_file         = false;
+         state->applied_lora_epoch       = UINT64_MAX;
+     }
+     block.states.clear();
+@@ -1160,7 +1175,7 @@ void ModelManager::release_params_storage_blocks(bool force,
+                                               target_states->find(state) == target_states->end()) {
+                                               return false;
+                                           }
+-                                          return state->pin_count == 0 &&
++                                          return state->pin_count == 0 && state->background_ticket == 0 &&
+                                                  !state->staged_to_compute_backend &&
+                                                  state->residency_mode == ResidencyMode::Disk;
+                                       });
+@@ -1202,6 +1217,8 @@ void ModelManager::erase_params_storage_block(ParamsStorageBlock* block) {
+ }
+ 
+ void ModelManager::release_all() {
++    finish_background_load();
++    allocator_thread_.wait_all();
+     clear_all_prefetched_params();
+     runtime_residencies_.clear();
+     workspace_reclaimers_.clear();
+@@ -1250,6 +1267,7 @@ bool ModelManager::resolve_required_tensor_states(const std::vector<ggml_tensor*
+ 
+ bool ModelManager::assign_compute_backend(const std::vector<ggml_tensor*>& tensors,
+                                           ggml_backend_t compute_backend) {
++    finish_background_load();
+     if (tensors.empty()) {
+         return true;
+     }
+@@ -1309,12 +1327,12 @@ size_t ModelManager::compute_backend_alloc_size(const std::vector<TensorState*>&
+     std::unordered_set<TensorState*> seen;
+     for (TensorState* state : states) {
+         if (state == nullptr || state->tensor == nullptr || !seen.insert(state).second ||
+-            should_ignore(*state) || is_optional_missing_tensor(state->name)) {
++            should_ignore(*state) || is_optional_missing_tensor(state->name) || state->mapped_from_file) {
+             continue;
+         }
+         const bool compute_resident =
+             state->compute_backend == state->params_backend
+-                ? state->loaded_to_params_backend
++                ? state->loaded_to_params_backend || state->background_ticket != 0
+                 : state->staged_to_compute_backend;
+         if (missing_only && compute_resident) {
+             continue;
+@@ -1437,6 +1455,7 @@ bool ModelManager::prepare_params(const std::vector<ggml_tensor*>& tensors) {
+     if (!resolve_required_tensor_states(tensors, required_states)) {
+         return false;
+     }
++    finish_background_loads_of(required_states);
+ 
+     if (!load_tensors_to_params_backend(required_states)) {
+         return false;
+@@ -1482,6 +1501,7 @@ void ModelManager::finish_compute_backend_usage(const std::vector<TensorState*>&
+ }
+ 
+ void ModelManager::release_compute_backend_params(const std::vector<ggml_tensor*>& tensors) {
++    // No need to wait for a background load: it never touches weights that are in use.
+     if (tensors.empty()) {
+         return;
+     }
+@@ -1493,6 +1513,7 @@ void ModelManager::release_compute_backend_params(const std::vector<ggml_tensor*
+ }
+ 
+ void ModelManager::evict_compute_backend_params(const std::vector<ggml_tensor*>& tensors) {
++    finish_background_load();
+     if (tensors.empty()) {
+         return;
+     }
+@@ -1566,7 +1587,7 @@ WeightResidencyInfo ModelManager::inspect_compute_backend_params(
+         }
+         const bool compute_resident =
+             state->compute_backend == state->params_backend
+-                ? state->loaded_to_params_backend
++                ? state->loaded_to_params_backend || state->background_ticket != 0
+                 : state->staged_to_compute_backend;
+         if (compute_resident) {
+             continue;
+@@ -1748,6 +1769,11 @@ bool ModelManager::ensure_compute_backend_capacity(
+         if (!resolve_required_tensor_states(candidate_params, candidate_states)) {
+             return false;
+         }
++        if (std::none_of(candidate_states.begin(), candidate_states.end(), [&](TensorState* state) {
++                return protected_states.count(state) != 0;
++            })) {
++            finish_background_loads_of(candidate_states);
++        }
+         for (TensorState* state : candidate_states) {
+             add_evictable_state(state);
+         }
+@@ -1756,6 +1782,7 @@ bool ModelManager::ensure_compute_backend_capacity(
+         }
+     }
+ 
++    finish_background_load();
+     std::vector<TensorState*> global_candidates;
+     global_candidates.reserve(tensor_states_.size());
+     for (const auto& state : tensor_states_) {
+diff --git a/src/model_manager.h b/src/model_manager.h
+index 67dc347..d6fbab9 100644
+--- a/src/model_manager.h
++++ b/src/model_manager.h
+@@ -2,6 +2,7 @@
+ #define __MODEL_MANAGER_H__
+ 
+ #include <cstdint>
++#include <deque>
+ #include <future>
+ #include <map>
+ #include <memory>
+@@ -11,6 +12,7 @@
+ #include <vector>
+ 
+ #include "core/file_readahead.h"
++#include "core/serial_worker.h"
+ #include "device_residency_manager.h"
+ #include "model_component.h"
+ #include "model_loader.h"
+@@ -56,8 +58,12 @@ private:
+ 
+         bool loaded_to_params_backend  = false;
+         bool staged_to_compute_backend = false;
++        bool mapped_from_file          = false;  // a lookup table that stays in host memory
+         uint64_t applied_lora_epoch    = UINT64_MAX;
+         uint64_t last_use_epoch        = 0;
++        // The background load that fills it, 0 if there is none. It has its memory, but no usable data yet.
++        uint64_t background_ticket = 0;
++        uint64_t reserve_ticket    = 0;  // the job that allocates memory for the buffer it will be in
+     };
+ 
+     struct ParamsStorageBlock {
+@@ -81,6 +87,28 @@ private:
+         std::vector<TensorData> tensors;
+     };
+ 
++    struct ParkedCopy {
++        uint8_t* dst = nullptr;
++        std::shared_ptr<uint8_t> src;
++        size_t size = 0;
++    };
++
++    // Weights being filled while the device computes. The loader thread writes into the buffers of `blocks`,
++    // their host copies and the results; everything else belongs to the thread that calls the manager.
++    struct BackgroundLoad {
++        uint64_t ticket = 0;
++        std::vector<TensorState*> states;
++        std::vector<TensorState*> file_states;
++        std::vector<ParamsStorageBlock*> blocks;
++        std::vector<ParkedCopy> copies;
++        size_t file_bytes = 0;
++        bool keep_copy    = false;  // these weights will be loaded again
++        // Results, valid once the job has run.
++        bool success     = false;
++        double fill_ms   = 0.0;
++        size_t ram_bytes = 0;
++    };
++
+     struct ComputeStagingBlock {
+         ggml_backend_t compute_backend = nullptr;
+         ggml_backend_buffer_t buffer   = nullptr;
+@@ -110,6 +138,15 @@ private:
+     std::vector<std::unique_ptr<ComputeStagingBlock>> compute_staging_blocks_;
+     std::vector<ParkedBlock> parked_blocks_;
+     sd::FileReadahead file_readahead_;
++    sd::FileReadahead idle_readahead_;  // for components that are not in use yet
++    std::deque<std::unique_ptr<BackgroundLoad>> background_loads_;  // in the order they run in
++    sd::SerialWorker loader_thread_;
++    sd::SerialWorker allocator_thread_;
++    ModelComponent last_run_component_ = ModelComponent::Count;       // see begin_last_run()
++    std::vector<std::vector<TensorState*>> next_model_parts_;         // still to be loaded, last part first
++    size_t next_model_part_bytes_ = 32 * 1024 * 1024;
++    bool another_run_follows_     = false;
++    bool weight_streaming_        = true;
+     std::map<ggml_backend_t, ggml_backend_buffer_type_t> split_buffer_types_;
+     std::map<ggml_backend_buffer_type_t, std::vector<std::pair<ggml_backend_t, size_t>>> split_buffer_devices_;
+     std::map<uintptr_t, std::unique_ptr<PrefetchBlock>> prefetch_blocks_;
+@@ -155,8 +192,12 @@ private:
+     bool can_mmap_storage(const TensorState& state) const;
+     bool alloc_params_buffers(const std::vector<TensorState*>& states,
+                               std::vector<ParamsStorageBlock*>& created_storage_blocks);
+-    bool load_tensors(const std::vector<TensorState*>& states);
++    bool load_tensors(const std::vector<TensorState*>& states, bool log_progress = true, bool uncached = false);
+     bool can_prefetch_from_disk(const TensorState& state) const;
++    void map_lookup_params(std::vector<TensorState*>& states);
++    static std::vector<std::pair<std::vector<TensorState*>, size_t>> split_into_buffers(
++        ggml_backend_buffer_type_t params_buft,
++        const std::vector<TensorState*>& states);
+     bool stage_tensors_to_compute_backend(const std::vector<TensorState*>& states);
+     size_t compute_backend_alloc_size(const std::vector<TensorState*>& states,
+                                       bool missing_only) const;
+@@ -181,8 +222,27 @@ private:
+     void release_params_storage_blocks(bool force                                            = false,
+                                        const std::unordered_set<TensorState*>* target_states = nullptr,
+                                        bool may_park                                         = false);
++    bool copy_block_to_ram(ParamsStorageBlock& block);
++    static void remember_weight_layouts(const ParamsStorageBlock& block);
+     bool park_params_storage_block(ParamsStorageBlock& block);
+     void unpark_params(const std::vector<TensorState*>& states);
++    void take_parked_blocks(const std::vector<TensorState*>& states,
++                            std::vector<ParamsStorageBlock*>& blocks,
++                            std::vector<ParkedCopy>& copies);
++    bool loads_in_background() const { return streams_weights() && !enable_mmap_ && loras_.empty(); }
++    bool background_loadable(TensorState& state);
++    // Neither there nor being loaded.
++    bool is_missing(const TensorState& state) const {
++        return !state.loaded_to_params_backend && state.background_ticket == 0 && !should_ignore(state) &&
++               !is_optional_missing_tensor(state.name);
++    }
++    size_t missing_bytes(const std::vector<TensorState*>& states) const { return compute_backend_alloc_size(states, true); }
++    bool start_background_load(const std::vector<std::vector<TensorState*>>& groups, bool keep_copy);
++    // Wait for background loads: up to this one, those that fill these weights, or all.
++    void finish_background_loads(uint64_t last_ticket) const;
++    void finish_background_loads_of(const std::vector<TensorState*>& states) const;
++    void finish_background_load() const { finish_background_loads(UINT64_MAX); }
++    std::vector<sd::FileRange> unread_file_ranges(const std::vector<TensorState*>& states) const;
+     void drop_parked_blocks(const std::unordered_set<TensorState*>* target_states = nullptr);
+     void free_compute_staging_block(ComputeStagingBlock& block);
+     void free_params_storage_block(ParamsStorageBlock& block);
+@@ -204,12 +264,17 @@ public:
+     ModelLoader::FileVersions source_versions(const std::set<ModelComponent>& components, const ModelLoader& loader) const;
+     size_t registered_params_size(const std::set<ModelComponent>& components) const;
+ 
+-    void prepare_file_io() { model_loader_.process_model_files(enable_mmap_, writable_mmap_); }
++    void prepare_file_io() {
++        finish_background_load();
++        model_loader_.process_model_files(enable_mmap_, writable_mmap_);
++    }
+     bool load_float_tensor(const std::string& name, std::vector<float>& data) {
++        finish_background_load();
+         return model_loader_.load_float_tensor(name, data, n_threads_, enable_mmap_);
+     }
+ 
+     void set_n_threads(int n_threads) {
++        finish_background_load();
+         n_threads_ = n_threads;
+         model_loader_.set_n_threads(n_threads);
+     }
+@@ -293,7 +358,41 @@ public:
+                                        const std::vector<ggml_tensor*>& required_params) const override;
+     bool segmented_compute_enabled() const override { return !segmented_compute_disabled_; }
+     bool prefetch_enabled() const override { return !prefetch_disabled_; }
++    // Loads weights ahead with the background loader and keeps copies of them in RAM. On by default. Without it, or
++    // if it cannot be used, prefetch_params() reads the next segment.
++    void set_weight_streaming(bool enabled);
++    bool streams_weights() const override;
+     bool readahead_params(const std::vector<ggml_tensor*>& tensors) override;
++    // Read weights of components that will be used later into the page cache, in this order; replaces the
++    // previous request, so an empty list stops it. `needed_soon` skips the check for enough free RAM.
++    void readahead_components(const std::vector<ModelComponent>& components, bool needed_soon = false);
++    bool load_params_in_background(const std::vector<std::vector<ggml_tensor*>>& buffers, bool keep_copy) override;
++    void reserve_params_memory(const std::vector<ggml_tensor*>& tensors) override;
++    bool background_loader_busy() const override;
++    void wait_for_background_loads() const override { finish_background_load(); }
++    bool load_next_model_part(const DeviceMemoryRequest& request) override;
++    void release_used_params(const std::vector<ggml_tensor*>& tensors) override;
++    bool another_run_follows() const override { return another_run_follows_; }
++    std::pair<size_t, size_t> weight_capacity(const DeviceMemoryRequest& request,
++                                              const std::vector<ggml_tensor*>& tensors) const override;
++    bool all_loaded(const std::vector<ggml_tensor*>& tensors) const override;
++    std::vector<std::pair<std::vector<ggml_tensor*>, size_t>> missing_buffers(const std::vector<ggml_tensor*>& tensors) const override;
++    bool try_make_room(const DeviceMemoryRequest& request,
++                       const std::vector<ggml_tensor*>& required,
++                       const std::vector<std::vector<ggml_tensor*>>& evictable) override;
++    // The run that comes next is followed by another one of the same graph, for example the next step.
++    void set_another_run_follows(bool follows) { another_run_follows_ = follows; }
++    // The next run is the last one of this image that needs the weights of `component`: every segment gives
++    // its weights up when it is done, so that the following ones find memory that is already mapped, and
++    // the weights `next`, which the model after it needs, are loaded meanwhile. Only a hint; a wrong one
++    // costs a reload.
++    void begin_last_run(ModelComponent component, const std::vector<ggml_tensor*>& next = {});
++    void end_last_run();
++    void set_next_model_part_bytes(size_t bytes) { next_model_part_bytes_ = bytes; }
++    // Nothing is going to run for a while: give back what was loaded or kept for a next step.
++    void finish_generation();
++    bool budget_holds(const DeviceMemoryRequest& request,
++                      const std::vector<ggml_tensor*>& tensors) const override;
+     void release_compute_backend_params(const std::vector<ggml_tensor*>& tensors) override;
+     void evict_compute_backend_params(const std::vector<ggml_tensor*>& tensors) override;
+     WeightResidencyInfo inspect_compute_backend_params(
+diff --git a/src/model_manager_files.cpp b/src/model_manager_files.cpp
+index 3ad77fc..78ca98b 100644
+--- a/src/model_manager_files.cpp
++++ b/src/model_manager_files.cpp
+@@ -17,6 +17,7 @@ static bool same_tensor_source(const TensorStorage& a, const TensorStorage& b) {
+ }
+ 
+ void ModelManager::invalidate_sources(const std::unordered_set<TensorState*>& states) {
++    finish_background_load();
+     auto affected = states;
+     drop_parked_blocks(&states);
+     for (const auto& block : params_storage_blocks_) {
+@@ -56,6 +57,7 @@ void ModelManager::invalidate_sources(const std::unordered_set<TensorState*>& st
+ }
+ 
+ bool ModelManager::set_loader(ModelLoader loader) {
++    finish_background_load();
+     if (!workspace_reclaimers_.empty() || std::any_of(tensor_states_.begin(), tensor_states_.end(), [](const auto& state) {
+             return state->pin_count != 0;
+         })) {
+@@ -104,6 +106,7 @@ bool ModelManager::set_loader(ModelLoader loader) {
+ }
+ 
+ bool ModelManager::add_file(const std::string& path, const std::string& prefix, ModelLoader::FileId* id, bool force) {
++    finish_background_load();
+     ModelLoader candidate = model_loader_;
+     ModelLoader::FileId added_id;
+     if (!candidate.add_file(path, prefix, &added_id, force) || !set_loader(std::move(candidate))) {
+@@ -116,11 +119,13 @@ bool ModelManager::add_file(const std::string& path, const std::string& prefix,
+ }
+ 
+ bool ModelManager::del_file(ModelLoader::FileId id) {
++    finish_background_load();
+     ModelLoader candidate = model_loader_;
+     return candidate.del_file(id) && set_loader(std::move(candidate));
+ }
+ 
+ bool ModelManager::refresh_files() {
++    finish_background_load();
+     ModelLoader candidate = model_loader_;
+     return candidate.refresh_files() && set_loader(std::move(candidate));
+ }
+diff --git a/src/model_manager_parking.cpp b/src/model_manager_parking.cpp
+index b31a4a4..d28855b 100644
+--- a/src/model_manager_parking.cpp
++++ b/src/model_manager_parking.cpp
+@@ -6,6 +6,7 @@
+ #include <cstring>
+ #include <new>
+ #include <thread>
++#include <tuple>
+ 
+ #include "core/util.h"
+ 
+@@ -13,9 +14,22 @@
+ // segments at its end are evicted and loaded again in every step. Keep a copy of them in RAM instead,
+ // already in the device layout, and read ahead what does have to come from the file.
+ // LOCALDREAM_FAST_STREAM=0 turns both off.
+-static bool fast_stream_enabled() {
++bool ModelManager::streams_weights() const {
+     static const bool enabled = sd_fast_kernel_enabled("LOCALDREAM_FAST_STREAM");
+-    return enabled;
++    return enabled && weight_streaming_;
++}
++
++void ModelManager::set_weight_streaming(bool enabled) {
++    if (enabled == weight_streaming_) {
++        return;
++    }
++    finish_background_load();
++    allocator_thread_.wait_all();
++    clear_all_prefetched_params();
++    file_readahead_.clear();
++    idle_readahead_.clear();
++    drop_parked_blocks();
++    weight_streaming_ = enabled;
+ }
+ 
+ // RAM that has to stay available for the rest of the system while weights are parked.
+@@ -44,13 +58,13 @@ static size_t available_ram_bytes() {
+ 
+ using hexagon_buffer_fn = bool (*)(ggml_backend_buffer_t);
+ 
++static void* hexagon_buffer_type_proc(ggml_backend_buffer_type_t buft, const char* name) {
++    ggml_backend_dev_t device = ggml_backend_buft_get_device(buft);
++    return device != nullptr ? ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(device), name) : nullptr;
++}
++
+ static hexagon_buffer_fn hexagon_buffer_proc(ggml_backend_buffer_t buffer, const char* name) {
+-    ggml_backend_dev_t device = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buffer));
+-    if (device == nullptr) {
+-        return nullptr;
+-    }
+-    return reinterpret_cast<hexagon_buffer_fn>(
+-        ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(device), name));
++    return reinterpret_cast<hexagon_buffer_fn>(hexagon_buffer_type_proc(ggml_backend_buffer_get_type(buffer), name));
+ }
+ 
+ static void parallel_copy(uint8_t* dst, const uint8_t* src, size_t size) {
+@@ -66,9 +80,48 @@ static void parallel_copy(uint8_t* dst, const uint8_t* src, size_t size) {
+     }
+ }
+ 
++void ModelManager::remember_weight_layouts(const ParamsStorageBlock& block) {
++    const auto remember = reinterpret_cast<void (*)(ggml_tensor*)>(
++        reinterpret_cast<void*>(hexagon_buffer_proc(block.buffer, "ggml_backend_hexagon_remember_weight")));
++    if (remember == nullptr) {
++        return;
++    }
++    for (const TensorState* state : block.states) {
++        if (state != nullptr && state->tensor != nullptr) {
++            remember(state->tensor);
++        }
++    }
++}
++
++// Safe on the thread that has just filled the block.
++bool ModelManager::copy_block_to_ram(ParamsStorageBlock& block) {
++    const size_t size = ggml_backend_buffer_get_size(block.buffer);
++    for (const TensorState* state : block.states) {
++        if (state->component != ModelComponent::Diffusion && state->component != ModelComponent::HighNoiseDiffusion) {
++            return false;
++        }
++    }
++    if (block.host_copy != nullptr) {
++        return true;
++    }
++    if (available_ram_bytes() < parking_min_available_bytes() + size) {
++        return false;
++    }
++    const int64_t start = ggml_time_us();
++    std::shared_ptr<uint8_t> copy(new (std::nothrow) uint8_t[size], std::default_delete<uint8_t[]>());
++    if (copy == nullptr) {
++        return false;
++    }
++    parallel_copy(copy.get(), static_cast<const uint8_t*>(ggml_backend_buffer_get_base(block.buffer)), size);
++    block.host_copy = std::move(copy);
++    LOG_INFO("[timing] params: %zu tensors (%zu MiB) copied to RAM in %.1f ms",
++             block.states.size(), size >> 20, (ggml_time_us() - start) / 1000.0);
++    return true;
++}
++
+ // On success the block has given up its buffer and its states count as not loaded.
+ bool ModelManager::park_params_storage_block(ParamsStorageBlock& block) {
+-    if (!fast_stream_enabled() || block.buffer == nullptr || !block.mmap_tensor_stores.empty() || !loras_.empty()) {
++    if (!streams_weights() || block.buffer == nullptr || !block.mmap_tensor_stores.empty() || !loras_.empty()) {
+         return false;
+     }
+     for (const TensorState* state : block.states) {
+@@ -89,18 +142,10 @@ bool ModelManager::park_params_storage_block(ParamsStorageBlock& block) {
+         }
+         return false;
+     }
+-    const auto* base  = static_cast<const uint8_t*>(ggml_backend_buffer_get_base(block.buffer));
+-    const size_t size = ggml_backend_buffer_get_size(block.buffer);
+-    if (block.host_copy == nullptr) {
+-        const int64_t start = ggml_time_us();
+-        block.host_copy.reset(new (std::nothrow) uint8_t[size], std::default_delete<uint8_t[]>());
+-        if (block.host_copy == nullptr) {
+-            return false;
+-        }
+-        parallel_copy(block.host_copy.get(), base, size);
+-        LOG_INFO("[timing] params: %zu tensors (%zu MiB) copied to RAM in %.1f ms",
+-                 block.states.size(), size >> 20, (ggml_time_us() - start) / 1000.0);
++    if (!copy_block_to_ram(block)) {
++        return false;
+     }
++    const auto* base = static_cast<const uint8_t*>(ggml_backend_buffer_get_base(block.buffer));
+ 
+     ParkedBlock parked;
+     parked.buffer    = block.buffer;
+@@ -120,13 +165,13 @@ bool ModelManager::park_params_storage_block(ParamsStorageBlock& block) {
+     return true;
+ }
+ 
+-// Bring back the parked blocks that hold only tensors of this request. A block that overlaps it in part is
+-// dropped: those tensors are about to be loaded from the file.
+-void ModelManager::unpark_params(const std::vector<TensorState*>& states) {
++// Give the parked blocks that hold only tensors of this request their buffers back; the caller has to do
++// the copies before the tensors are used. A block that overlaps the request in part is dropped: those
++// tensors are about to be loaded from the file.
++void ModelManager::take_parked_blocks(const std::vector<TensorState*>& states,
++                                      std::vector<ParamsStorageBlock*>& blocks,
++                                      std::vector<ParkedCopy>& copies) {
+     const std::unordered_set<TensorState*> wanted(states.begin(), states.end());
+-    const int64_t start = ggml_time_us();
+-    size_t tensors      = 0;
+-    size_t bytes        = 0;
+     for (auto it = parked_blocks_.begin(); it != parked_blocks_.end();) {
+         const size_t hits = static_cast<size_t>(std::count_if(it->tensors.begin(), it->tensors.end(), [&](const auto& entry) {
+             return wanted.count(entry.state) != 0;
+@@ -142,28 +187,441 @@ void ModelManager::unpark_params(const std::vector<TensorState*>& states) {
+             continue;
+         }
+         auto* base = static_cast<uint8_t*>(ggml_backend_buffer_get_base(it->buffer));
+-        parallel_copy(base, it->host_copy.get(), ggml_backend_buffer_get_size(it->buffer));
++        copies.push_back({base, it->host_copy, ggml_backend_buffer_get_size(it->buffer)});
+         auto block       = std::make_unique<ParamsStorageBlock>();
+         block->buffer    = it->buffer;
+         block->host_copy = it->host_copy;
+         for (const auto& entry : it->tensors) {
+-            entry.state->tensor->buffer            = entry.buffer;
+-            entry.state->tensor->data              = base + entry.offset;
+-            entry.state->tensor->extra             = entry.extra;
+-            entry.state->loaded_to_params_backend = true;
++            entry.state->tensor->buffer = entry.buffer;
++            entry.state->tensor->data   = base + entry.offset;
++            entry.state->tensor->extra  = entry.extra;
+             block->states.push_back(entry.state);
+         }
+-        tensors += it->tensors.size();
+-        bytes += ggml_backend_buffer_get_size(it->buffer);
++        blocks.push_back(block.get());
+         params_storage_blocks_.push_back(std::move(block));
+         it = parked_blocks_.erase(it);
+     }
++}
++
++void ModelManager::unpark_params(const std::vector<TensorState*>& states) {
++    const int64_t start = ggml_time_us();
++    std::vector<ParamsStorageBlock*> blocks;
++    std::vector<ParkedCopy> copies;
++    take_parked_blocks(states, blocks, copies);
++    size_t bytes = 0;
++    for (const auto& copy : copies) {
++        parallel_copy(copy.dst, copy.src.get(), copy.size);
++        bytes += copy.size;
++    }
++    size_t tensors = 0;
++    for (auto* block : blocks) {
++        for (TensorState* state : block->states) {
++            state->loaded_to_params_backend = true;
++        }
++        tensors += block->states.size();
++    }
+     if (tensors > 0) {
+         LOG_INFO("[timing] params: %zu tensors (%zu MiB) restored from RAM in %.1f ms",
+                  tensors, bytes >> 20, (ggml_time_us() - start) / 1000.0);
+     }
+ }
+ 
++bool ModelManager::background_loadable(TensorState& state) {
++    ggml_backend_dev_t device = state.compute_backend != nullptr ? ggml_backend_get_device(state.compute_backend) : nullptr;
++    if (state.compute_backend != state.params_backend || device == nullptr || state.usage_op != GGML_OP_NONE ||
++        ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(device), "ggml_backend_hexagon_buffer_park") == nullptr ||
++        !state.has_source || state.source_file != 0 || state.pin_count > 0 ||
++        state.tensor == nullptr || state.tensor->data != nullptr || state.tensor->view_src != nullptr ||
++        !(state.metadata_validated || validate_tensor(state))) {
++        return false;
++    }
++    state.metadata_validated = true;
++    return true;
++}
++
++// How many loads may wait for the loader thread. The segments differ in how long they take, and a load can
++// only be started between two of them: with a few in reserve the loader does not run dry.
++static constexpr size_t MAX_BACKGROUND_LOADS = 3;
++
++bool ModelManager::background_loader_busy() const {
++    uint64_t finished = 0;
++    for (const auto& load : background_loads_) {
++        if (loader_thread_.finished(load->ticket)) {
++            finished = load->ticket;
++        }
++    }
++    finish_background_loads(finished);
++    return background_loads_.size() >= MAX_BACKGROUND_LOADS;
++}
++
++void ModelManager::reserve_params_memory(const std::vector<ggml_tensor*>& tensors) {
++    // In a last run the weights go where the ones already used were.
++    if (!loads_in_background() || last_run_component_ != ModelComponent::Count) {
++        return;
++    }
++    for (const auto& buffer : missing_buffers(tensors)) {
++        std::vector<TensorState*> states;
++        if (!resolve_required_tensor_states(buffer.first, states) || states.front()->reserve_ticket != 0 ||
++            !background_loadable(*states.front())) {
++            continue;
++        }
++        const auto buft    = params_buffer_type_for(*states.front());
++        const auto reserve = reinterpret_cast<void (*)(ggml_backend_buffer_type_t, size_t)>(
++            hexagon_buffer_type_proc(buft, "ggml_backend_hexagon_reserve_buffer"));
++        if (reserve == nullptr) {
++            return;
++        }
++        const size_t size                = buffer.second;
++        states.front()->reserve_ticket = allocator_thread_.submit([=] { reserve(buft, size); });
++    }
++}
++
++bool ModelManager::load_params_in_background(const std::vector<std::vector<ggml_tensor*>>& buffers, bool keep_copy) {
++    if (!loads_in_background()) {
++        return false;
++    }
++    std::vector<std::vector<TensorState*>> groups;
++    for (const auto& tensors : buffers) {
++        std::vector<TensorState*> states;
++        if (!resolve_required_tensor_states(tensors, states)) {
++            return false;
++        }
++        groups.emplace_back();
++        for (TensorState* state : states) {
++            if (is_missing(*state)) {
++                if (!background_loadable(*state)) {
++                    return false;
++                }
++                groups.back().push_back(state);
++            }
++        }
++    }
++    return start_background_load(groups, keep_copy);
++}
++
++bool ModelManager::load_next_model_part(const DeviceMemoryRequest& request) {
++    if (last_run_component_ == ModelComponent::Count || next_model_parts_.empty()) {
++        return false;
++    }
++    const auto part = next_model_parts_.back();
++    if (!check_capacity(request, part).fits() ||
++        !std::all_of(part.begin(), part.end(), [&](TensorState* state) { return background_loadable(*state); })) {
++        return false;
++    }
++    next_model_parts_.pop_back();
++    return start_background_load({part}, false);
++}
++
++// Memory is allocated and freed on the calling thread only, which is also the one that uses the device.
++bool ModelManager::start_background_load(const std::vector<std::vector<TensorState*>>& groups, bool keep_copy) {
++    auto load       = std::make_unique<BackgroundLoad>();
++    load->keep_copy = keep_copy;
++    for (const auto& group : groups) {
++        load->states.insert(load->states.end(), group.begin(), group.end());
++    }
++    if (load->states.empty()) {
++        return true;
++    }
++    take_parked_blocks(load->states, load->blocks, load->copies);
++    for (const auto& group : groups) {
++        std::vector<TensorState*> file_states;
++        for (TensorState* state : group) {
++            if (state->tensor->data == nullptr) {
++                file_states.push_back(state);
++            }
++        }
++        for (TensorState* state : file_states) {
++            if (state->reserve_ticket != 0) {
++                allocator_thread_.wait(state->reserve_ticket);
++                state->reserve_ticket = 0;
++            }
++        }
++        if (!file_states.empty() && !alloc_params_buffers(file_states, load->blocks)) {
++            for (ParamsStorageBlock* block : load->blocks) {
++                free_params_storage_block(*block);
++                erase_params_storage_block(block);
++            }
++            return false;
++        }
++        load->file_states.insert(load->file_states.end(), file_states.begin(), file_states.end());
++    }
++    load->file_bytes = compute_backend_alloc_size(load->file_states, false);
++
++    BackgroundLoad* job = load.get();
++    load->ticket        = loader_thread_.submit([this, job] {
++        const int64_t start = ggml_time_us();
++        for (const auto& copy : job->copies) {
++            parallel_copy(copy.dst, copy.src.get(), copy.size);
++            job->ram_bytes += copy.size;
++        }
++        // The page cache only has to keep what will be read again: weights that are needed again and do not
++        // get a copy in RAM. No progress reports, they belong to the thread that runs the model.
++        const bool copy = job->keep_copy && available_ram_bytes() >= parking_min_available_bytes() + job->file_bytes;
++        job->success    = job->file_states.empty() || load_tensors(job->file_states, false, copy || !job->keep_copy);
++        job->fill_ms    = (ggml_time_us() - start) / 1000.0;
++        for (size_t i = 0; job->success && copy && i < job->blocks.size(); ++i) {
++            copy_block_to_ram(*job->blocks[i]);
++        }
++    });
++
++    const uint64_t epoch = ++residency_epoch_;
++    for (TensorState* state : load->states) {
++        state->background_ticket = load->ticket;
++        state->last_use_epoch    = epoch;  // not the first to be evicted
++    }
++    background_loads_.push_back(std::move(load));
++    return true;
++}
++
++void ModelManager::finish_background_loads(uint64_t last_ticket) const {
++    auto* self = const_cast<ModelManager*>(this);
++    while (!background_loads_.empty() && background_loads_.front()->ticket <= last_ticket) {
++        const auto load = std::move(self->background_loads_.front());
++        self->background_loads_.pop_front();
++        const int64_t start = ggml_time_us();
++        loader_thread_.wait(load->ticket);
++        for (TensorState* state : load->states) {
++            state->background_ticket        = 0;
++            state->loaded_to_params_backend = load->success;
++        }
++        if (!load->success) {
++            // Whoever needs them loads them again on its own thread and reports what is wrong.
++            for (ParamsStorageBlock* block : load->blocks) {
++                self->free_params_storage_block(*block);
++                self->erase_params_storage_block(block);
++            }
++        }
++        LOG_INFO("[timing] params: %zu tensors %s in the background, %zu MiB from RAM, %zu MiB from the file, %.1f ms, waited %.1f ms",
++                 load->states.size(), load->success ? "loaded" : "failed to load", load->ram_bytes >> 20,
++                 load->file_bytes >> 20, load->fill_ms, (ggml_time_us() - start) / 1000.0);
++    }
++}
++
++void ModelManager::finish_background_loads_of(const std::vector<TensorState*>& states) const {
++    uint64_t last = 0;
++    for (const TensorState* state : states) {
++        last = std::max(last, state != nullptr ? state->background_ticket : 0);
++    }
++    finish_background_loads(last);
++}
++
++std::pair<size_t, size_t> ModelManager::weight_capacity(const DeviceMemoryRequest& request,
++                                                        const std::vector<ggml_tensor*>& tensors) const {
++    std::vector<TensorState*> states;
++    if (!loads_in_background() || request.compute_backend == nullptr ||
++        hexagon_buffer_type_proc(ggml_backend_get_default_buffer_type(request.compute_backend), "ggml_backend_hexagon_buffer_park") == nullptr ||
++        !resolve_required_tensor_states(tensors, states, request.compute_backend)) {
++        return {0, 0};
++    }
++    const auto check      = check_capacity(request, {});
++    const auto available  = [](size_t have, size_t need) { return have == SIZE_MAX ? SIZE_MAX : have > need ? have - need
++                                                                                                            : 0; };
++    const size_t free     = std::min(available(check.available_device_bytes, check.required_device_bytes),
++                                     available(check.available_budget_bytes, check.required_budget_bytes));
++    const size_t total    = compute_backend_alloc_size(states, false);
++    const size_t resident = total - missing_bytes(states);
++    return {free > SIZE_MAX - resident ? SIZE_MAX : free + resident, total};
++}
++
++bool ModelManager::all_loaded(const std::vector<ggml_tensor*>& tensors) const {
++    return std::all_of(tensors.begin(), tensors.end(), [&](const ggml_tensor* tensor) {
++        const auto state = tensor_states_by_tensor_.find(tensor);
++        return state == tensor_states_by_tensor_.end() || !is_missing(*state->second);
++    });
++}
++
++std::vector<std::pair<std::vector<ggml_tensor*>, size_t>> ModelManager::missing_buffers(const std::vector<ggml_tensor*>& tensors) const {
++    std::vector<std::pair<std::vector<ggml_tensor*>, size_t>> buffers;
++    std::vector<TensorState*> states;
++    if (!resolve_required_tensor_states(tensors, states)) {
++        return buffers;
++    }
++    std::map<ggml_backend_buffer_type_t, std::vector<TensorState*>> states_by_buffer_type;
++    for (TensorState* state : states) {
++        if (!should_ignore(*state) && !is_optional_missing_tensor(state->name)) {
++            ggml_backend_buffer_type_t buft = state->tensor->buffer != nullptr ? ggml_backend_buffer_get_type(state->tensor->buffer)
++                                                                               : params_buffer_type_for(*state);
++            if (buft != nullptr) {
++                states_by_buffer_type[buft].push_back(state);
++            }
++        }
++    }
++    for (const auto& entry : states_by_buffer_type) {
++        for (const auto& chunk : split_into_buffers(entry.first, entry.second)) {
++            std::vector<ggml_tensor*> missing;
++            for (const TensorState* state : chunk.first) {
++                if (is_missing(*state)) {
++                    missing.push_back(state->tensor);
++                }
++            }
++            if (!missing.empty()) {
++                buffers.emplace_back(std::move(missing), chunk.second);
++            }
++        }
++    }
++    return buffers;
++}
++
++bool ModelManager::try_make_room(const DeviceMemoryRequest& request,
++                                 const std::vector<ggml_tensor*>& required,
++                                 const std::vector<std::vector<ggml_tensor*>>& evictable) {
++    std::vector<TensorState*> states;
++    if (!resolve_required_tensor_states(required, states, request.compute_backend)) {
++        return false;
++    }
++    for (const auto& tensors : evictable) {
++        if (check_capacity(request, states).fits()) {
++            return true;
++        }
++        std::vector<TensorState*> evicted;
++        if (!resolve_required_tensor_states(tensors, evicted)) {
++            return false;
++        }
++        const std::unordered_set<TensorState*> targets(evicted.begin(), evicted.end());
++        release_params_storage_blocks(false, &targets, true);
++    }
++    return check_capacity(request, states).fits();
++}
++
++void ModelManager::begin_last_run(ModelComponent component, const std::vector<ggml_tensor*>& next) {
++    end_last_run();
++    if (!loads_in_background()) {
++        return;
++    }
++    last_run_component_ = component;
++
++    std::vector<TensorState*> states;
++    if (!resolve_required_tensor_states(next, states)) {
++        return;
++    }
++    states.erase(std::remove_if(states.begin(), states.end(), [&](TensorState* state) {
++                     return state->residency_mode != ResidencyMode::Disk || !is_missing(*state) || !background_loadable(*state);
++                 }),
++                 states.end());
++    std::sort(states.begin(), states.end(), [](const TensorState* a, const TensorState* b) {
++        return std::tie(a->source.file_index, a->source.offset) < std::tie(b->source.file_index, b->source.offset);
++    });
++    size_t bytes = next_model_part_bytes_;
++    for (TensorState* state : states) {
++        if (bytes >= next_model_part_bytes_) {
++            next_model_parts_.emplace_back();
++            bytes = 0;
++        }
++        next_model_parts_.back().push_back(state);
++        bytes += ggml_nbytes(state->tensor);
++    }
++    std::reverse(next_model_parts_.begin(), next_model_parts_.end());
++}
++
++void ModelManager::end_last_run() {
++    last_run_component_ = ModelComponent::Count;
++    next_model_parts_.clear();
++}
++
++void ModelManager::release_used_params(const std::vector<ggml_tensor*>& tensors) {
++    if (last_run_component_ == ModelComponent::Count) {
++        return;
++    }
++    std::vector<TensorState*> states;
++    if (!resolve_required_tensor_states(tensors, states)) {
++        return;
++    }
++    std::unordered_set<TensorState*> used;
++    for (TensorState* state : states) {
++        if (state != nullptr && state->component == last_run_component_) {
++            used.insert(state);
++        }
++    }
++    if (!used.empty()) {
++        release_params_storage_blocks(false, &used);
++    }
++}
++
++void ModelManager::finish_generation() {
++    finish_background_load();
++    allocator_thread_.wait_all();
++    end_last_run();
++    std::unordered_set<TensorState*> unused;
++    std::set<ggml_backend_buffer_type_t> buffer_types;
++    for (const auto& state : tensor_states_) {
++        if (state->component == ModelComponent::VAE) {
++            unused.insert(state.get());  // loaded ahead for a decode that did not happen
++        }
++        if (state->params_backend != nullptr) {
++            buffer_types.insert(ggml_backend_get_default_buffer_type(state->params_backend));
++        }
++    }
++    release_params_storage_blocks(false, &unused);
++    for (ggml_backend_buffer_type_t buft : buffer_types) {
++        const auto trim = reinterpret_cast<void (*)(ggml_backend_buffer_type_t)>(
++            hexagon_buffer_type_proc(buft, "ggml_backend_hexagon_trim_buffers"));
++        if (trim != nullptr) {
++            trim(buft);
++        }
++    }
++}
++
++bool ModelManager::budget_holds(const DeviceMemoryRequest& request, const std::vector<ggml_tensor*>& tensors) const {
++    std::vector<TensorState*> states;
++    if (!resolve_required_tensor_states(tensors, states, request.compute_backend)) {
++        return false;
++    }
++    if (request.max_backend_bytes == 0) {
++        return true;
++    }
++    const size_t runtime = request.runtime_peak_bytes();
++    const size_t others  = other_runtime_resident_bytes(request.owner_id, request.compute_backend);
++    const size_t weights = compute_backend_alloc_size(states, false);
++    return runtime < request.max_backend_bytes && others < request.max_backend_bytes - runtime &&
++           weights <= request.max_backend_bytes - runtime - others;
++}
++
++// A lookup table is large, but a run needs only a few of its rows: map it instead of reading it.
++void ModelManager::map_lookup_params(std::vector<TensorState*>& states) {
++    constexpr size_t MIN_TABLE_BYTES = 16 * 1024 * 1024;
++    if (!loads_in_background()) {
++        return;
++    }
++    states.erase(std::remove_if(states.begin(), states.end(), [&](TensorState* state) {
++                     if (state->usage_op != GGML_OP_GET_ROWS || state->source_file != 0 || !state->has_source ||
++                         state->residency_mode != ResidencyMode::Disk || state->tensor == nullptr ||
++                         state->tensor->data != nullptr || state->tensor->view_src != nullptr ||
++                         state->source.type != state->tensor->type || state->source.is_f64 || state->source.is_i64 ||
++                         ggml_nbytes(state->tensor) < MIN_TABLE_BYTES) {
++                         return false;
++                     }
++                     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++                     if (cpu == nullptr || params_buffer_type_for(*state) != ggml_backend_dev_buffer_type(cpu)) {
++                         return false;
++                     }
++                     sd::FileRange range;
++                     if (!model_loader_.plain_file_range(state->source, range.path, range.offset, range.size) ||
++                         range.size != ggml_nbytes(state->tensor)) {
++                         return false;
++                     }
++                     std::shared_ptr<MmapWrapper> mapped = MmapWrapper::create(range.path);
++                     if (mapped == nullptr || range.size > mapped->size() || range.offset > mapped->size() - range.size) {
++                         return false;
++                     }
++                     ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(mapped->writable_data(), mapped->size());
++                     if (buffer == nullptr) {
++                         return false;
++                     }
++                     auto block = std::make_unique<ParamsStorageBlock>();
++                     block->mmap_tensor_stores.push_back({mapped, std::shared_ptr<ggml_backend_buffer>(buffer, ggml_backend_buffer_free)});
++                     block->states.push_back(state);
++                     params_storage_blocks_.push_back(std::move(block));
++                     state->tensor->buffer           = buffer;
++                     state->tensor->data             = mapped->writable_data() + range.offset;
++                     state->loaded_to_params_backend = true;
++                     state->mapped_from_file         = true;
++                     LOG_INFO("[timing] params: mapped '%s' (%zu MiB) instead of reading it",
++                              state->name.c_str(), static_cast<size_t>(range.size) >> 20);
++                     return true;
++                 }),
++                 states.end());
++}
++
+ void ModelManager::drop_parked_blocks(const std::unordered_set<TensorState*>* target_states) {
+     for (auto it = parked_blocks_.begin(); it != parked_blocks_.end();) {
+         if (target_states == nullptr ||
+@@ -178,14 +636,7 @@ void ModelManager::drop_parked_blocks(const std::unordered_set<TensorState*>* ta
+     }
+ }
+ 
+-bool ModelManager::readahead_params(const std::vector<ggml_tensor*>& tensors) {
+-    if (!fast_stream_enabled() || enable_mmap_) {
+-        return false;
+-    }
+-    std::vector<TensorState*> states;
+-    if (!resolve_required_tensor_states(tensors, states)) {
+-        return false;
+-    }
++std::vector<sd::FileRange> ModelManager::unread_file_ranges(const std::vector<TensorState*>& states) const {
+     std::unordered_set<const TensorState*> parked;
+     for (const auto& block : parked_blocks_) {
+         for (const auto& entry : block.tensors) {
+@@ -194,7 +645,7 @@ bool ModelManager::readahead_params(const std::vector<ggml_tensor*>& tensors) {
+     }
+     std::vector<sd::FileRange> ranges;
+     for (const TensorState* state : states) {
+-        if (state == nullptr || state->loaded_to_params_backend || !state->has_source || state->source_file != 0 ||
++        if (state == nullptr || state->loaded_to_params_backend || state->background_ticket != 0 || !state->has_source || state->source_file != 0 ||
+             parked.count(state) != 0) {
+             continue;
+         }
+@@ -203,6 +654,57 @@ bool ModelManager::readahead_params(const std::vector<ggml_tensor*>& tensors) {
+             ranges.push_back(std::move(range));
+         }
+     }
+-    file_readahead_.request(ranges);
++    return ranges;
++}
++
++bool ModelManager::readahead_params(const std::vector<ggml_tensor*>& tensors) {
++    if (!streams_weights() || enable_mmap_) {
++        return false;
++    }
++    std::vector<TensorState*> states;
++    if (!resolve_required_tensor_states(tensors, states)) {
++        return false;
++    }
++    file_readahead_.request(unread_file_ranges(states));
+     return true;
+ }
++
++void ModelManager::readahead_components(const std::vector<ModelComponent>& components, bool needed_soon) {
++    if (!streams_weights() || enable_mmap_) {
++        return;
++    }
++    // RAM to leave alone: what parked weights leave to the system, and room for them to grow.
++    const size_t reserve = parking_min_available_bytes() + (size_t{1} << 30);
++    const size_t free    = available_ram_bytes();
++    size_t budget        = needed_soon ? SIZE_MAX : free > reserve ? free - reserve
++                                                                   : 0;
++    size_t total         = 0;
++    std::vector<sd::FileRange> ranges;
++    for (ModelComponent component : components) {
++        std::vector<TensorState*> states;
++        for (const auto& state : tensor_states_) {
++            // Not the vision tower, which only reference images need, nor tables that are mapped.
++            if (state->component == component && state->name.find(".visual.") == std::string::npos &&
++                state->usage_op != GGML_OP_GET_ROWS) {
++                states.push_back(state.get());
++            }
++        }
++        auto part = unread_file_ranges(states);
++        std::sort(part.begin(), part.end(), [](const auto& a, const auto& b) {
++            return std::tie(a.path, a.offset) < std::tie(b.path, b.offset);
++        });
++        for (auto& range : part) {
++            if (range.size > budget) {
++                budget = 0;
++                break;
++            }
++            budget -= static_cast<size_t>(range.size);
++            total += static_cast<size_t>(range.size);
++            ranges.push_back(std::move(range));
++        }
++    }
++    if (!components.empty()) {
++        LOG_INFO("[timing] params: reading %zu MiB ahead, %zu MiB of RAM available", total >> 20, free >> 20);
++    }
++    idle_readahead_.request(ranges);
++}
+diff --git a/src/model_manager_prefetch.cpp b/src/model_manager_prefetch.cpp
+index 7215935..c45213f 100644
+--- a/src/model_manager_prefetch.cpp
++++ b/src/model_manager_prefetch.cpp
+@@ -29,7 +29,8 @@ ggml_backend_t ModelManager::prefetch_backend_for(ggml_backend_t compute_backend
+ }
+ 
+ bool ModelManager::can_prefetch_from_disk(const TensorState& state) const {
+-    return state.residency_mode == ResidencyMode::Disk && state.compute_backend == state.params_backend &&
++    return !loads_in_background() &&
++           state.residency_mode == ResidencyMode::Disk && state.compute_backend == state.params_backend &&
+            sd_backend_is(state.compute_backend, "HTP") && split_buffer_type_for(state) == nullptr;
+ }
+ 
+@@ -214,6 +215,7 @@ bool ModelManager::populate_prefetch_block(PrefetchBlock& block) {
+ WeightPrefetchResult ModelManager::prefetch_params(
+     uintptr_t owner_id,
+     const std::vector<ggml_tensor*>& tensors) {
++    finish_background_load();
+     if (tensors.empty()) {
+         return WeightPrefetchResult::AlreadyResident;
+     }
+@@ -299,6 +301,7 @@ WeightPrefetchResult ModelManager::prefetch_params(
+ bool ModelManager::activate_prefetched_params(
+     uintptr_t owner_id,
+     const std::vector<ggml_tensor*>& tensors) {
++    finish_background_load();
+     auto pending = prefetch_blocks_.find(owner_id);
+     if (pending != prefetch_blocks_.end() && pending->second->disk_read.valid()) {
+         bool loaded = synchronize_prefetch_block(*pending->second);
+@@ -367,6 +370,10 @@ bool ModelManager::activate_prefetched_params(
+ }
+ 
+ void ModelManager::clear_prefetched_params(uintptr_t owner_id) {
++    if (prefetch_blocks_.find(owner_id) == prefetch_blocks_.end()) {
++        return;
++    }
++    finish_background_load();
+     auto existing = prefetch_blocks_.find(owner_id);
+     if (existing == prefetch_blocks_.end()) {
+         return;
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+index 70f8d5d..d334ede 100644
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <algorithm>
+ #include <cinttypes>
++#include <climits>
+ #include <cmath>
+ #include <cstdlib>
+ #include <list>
+@@ -213,6 +214,7 @@ bool StableDiffusionGGML::reset_runners(const RunnerGroups& groups) {
+     for (auto group : groups) {
+         switch (group) {
+             case RunnerGroup::Core:
++                condition_cache.clear();
+                 cond_stage_model.reset();
+                 diffusion_model.reset();
+                 high_noise_diffusion_model.reset();
+@@ -1163,6 +1165,13 @@ bool StableDiffusionGGML::validate_and_load_runners() {
+         LOG_VERBOSE("model metadata validated; weights pre-loaded to params backend");
+     } else {
+         LOG_VERBOSE("model metadata validated; weights will be prepared lazily");
++        // The video models load the next segment with prefetch_params().
++        model_manager->set_weight_streaming(!sd_version_is_wan(version) && version != VERSION_MINIMAX_H3);
++        if (backend_manager.params_backend_is_disk(SDBackendModule::TE) &&
++            backend_manager.params_backend_is_disk(SDBackendModule::DIFFUSION)) {
++            // Streamed weights: storage has nothing else to do until the first prompt arrives.
++            model_manager->readahead_components({ModelComponent::Conditioner, ModelComponent::Diffusion});
++        }
+     }
+ 
+     {
+@@ -2188,7 +2197,8 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+                                                         : sampling_init_latent;
+     sd::Tensor<float> denoised                    = x_t;
+ 
+-    auto denoise = [&](const sd::Tensor<float>& x, float sigma, int step) -> sd::guidance::GuiderOutput {
++    bool vae_read_ahead = false;
++    auto denoise        = [&](const sd::Tensor<float>& x, float sigma, int step) -> sd::guidance::GuiderOutput {
+         if (get_cancel_flag() == SD_CANCEL_ALL) {
+             LOG_VERBOSE("cancelling generation");
+             return {};
+@@ -2197,6 +2207,11 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+         if (step == 1 || step == -1) {
+             pretty_progress(0, (int)steps, 0);
+             last_progress_us = ggml_time_us();
++            model_manager->readahead_components({});  // the storage is needed for this model now
++        }
++        if (step == static_cast<int>(steps) && !vae_read_ahead) {
++            vae_read_ahead = true;
++            model_manager->readahead_components({ModelComponent::VAE}, true);
+         }
+ 
+         std::vector<float> scaling = denoiser->get_scalings(sigma);
+@@ -2286,6 +2301,11 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+                                           !ref_latents.empty() &&
+                                           sd_version_supports_ref_latent_img_cfg(version);
+ 
++        // After the last pass of the last step the diffusion model has done its work.
++        int passes_left = step == static_cast<int>(steps)
++                              ? 1 + !uncond.empty() + !img_uncond.empty() + (is_skiplayer_step && slg_scale != 0.0f)
++                              : INT_MAX;
++
+         auto run_condition = [&](const SDCondition& condition,
+                                  const sd::Tensor<float>* c_concat_override                 = nullptr,
+                                  const std::vector<int>* local_skip_layers                  = nullptr,
+@@ -2368,8 +2388,20 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+                 extension->before_diffusion(diffusion_params, step);
+             }
+ 
++            const bool last_pass = --passes_left == 0;
++            if (last_pass && sampling_last_image) {
++                std::vector<ggml_tensor*> vae_params;
++                if (first_stage_model != nullptr && version != VERSION_QWEN_IMAGE_LAYERED && animatediff_num_frames <= 1 &&
++                    backend_manager.params_backend_is_disk(SDBackendModule::VAE)) {
++                    vae_params = first_stage_model->decode_params(n_threads, first_stage_model->diffusion_to_vae_latents(x), vae_tiling_params);
++                }
++                model_manager->begin_last_run(ModelComponent::Diffusion, vae_params);
++            }
++            model_manager->set_another_run_follows(!last_pass);
+             const int64_t forward_start_us = ggml_time_us();
+             auto output_opt                = work_diffusion_model->compute(n_threads, diffusion_params);
++            model_manager->end_last_run();
++            model_manager->set_another_run_follows(false);
+             if (forward_us.empty()) {
+                 first_forward_start_us = forward_start_us;
+             }
+@@ -2658,7 +2690,41 @@ sd::Tensor<float> StableDiffusionGGML::decode_first_stage(const sd::Tensor<float
+         return sd::ops::clamp((x + 1.f) * 0.5f, 0.0f, 1.0f);
+     }
+     auto latents                      = first_stage_model->diffusion_to_vae_latents(x);
+-    auto decoded                      = first_stage_model->decode(n_threads, latents, vae_tiling_params, decode_video, circular_x, circular_y);
++    first_stage_model->retries_failed_decode = !vae_tiling_params.enabled;
++
++    auto decoded = first_stage_model->decode(n_threads, latents, vae_tiling_params, decode_video, circular_x, circular_y);
++    if (decoded.empty() && !vae_tiling_params.enabled && version == VERSION_QWEN_IMAGE_2_1 && !circular_x && !circular_y &&
++        sd_fast_kernel_enabled("LOCALDREAM_FAST_VAE")) {
++        // Fewer tiles than the general fallback below, which overlaps them by half.
++        const int scale          = first_stage_model->get_scale_factor();
++        sd_tiling_params_t tiles = vae_tiling_params;
++        tiles.enabled            = true;
++        tiles.rel_size_x         = 0.f;
++        tiles.rel_size_y         = 0.f;
++        tiles.tile_size_x        = 0;
++        tiles.tile_size_y        = 0;
++        tiles.target_overlap     = 0.2f;
++        for (const int max_tile : {576, 512, 384}) {
++            if (max_tile > 512 && std::getenv("LOCALDREAM_HTP_MAX_COMPUTE_MIB") != nullptr) {
++                continue;
++            }
++            const int size_x = VAE::fewest_tiles_size(latents.shape()[0], max_tile / scale, 128 / scale);
++            const int size_y = VAE::fewest_tiles_size(latents.shape()[1], max_tile / scale, 128 / scale);
++            const bool whole = size_x == latents.shape()[0] && size_y == latents.shape()[1];
++            if (whole || (size_x == tiles.tile_size_x && size_y == tiles.tile_size_y)) {
++                continue;  // failed already
++            }
++            tiles.tile_size_x = size_x;
++            tiles.tile_size_y = size_y;
++            LOG_INFO("VAE decode does not fit, going on with tiles of %dx%d", size_x, size_y);
++            decoded = first_stage_model->decode(n_threads, latents, tiles, decode_video, circular_x, circular_y);
++            if (!decoded.empty()) {
++                break;
++            }
++        }
++    }
++    first_stage_model->retries_failed_decode = false;
++
+     const bool prefer_temporal_tiling = decode_video && first_stage_model->can_temporal_tile_decode();
+     while (decoded.empty() &&
+            sd::backend_fit::prepare_vae_decode_retry_tiling(vae_tiling_params, prefer_temporal_tiling)) {
+diff --git a/src/pipeline/diffusion_engine.h b/src/pipeline/diffusion_engine.h
+index 15175e1..655ed4e 100644
+--- a/src/pipeline/diffusion_engine.h
++++ b/src/pipeline/diffusion_engine.h
+@@ -57,6 +57,10 @@ public:
+     float active_flow_shift          = INFINITY;
+ 
+     std::shared_ptr<Conditioner> cond_stage_model;
++    // Results of the text encoder for the last prompts, newest first: a new seed or step count with the
++    // same prompt does not need the encoder. Empty while LoRAs or images are part of the conditioning.
++    std::list<std::pair<std::string, std::shared_ptr<const SDCondition>>> condition_cache;
++    bool sampling_last_image = false;  // the next sample() is the last one before its latents are decoded
+     std::shared_ptr<FrozenCLIPVisionEmbedder> clip_vision;  // for svd or wan2.1 i2v
+     std::shared_ptr<DiffusionModelRunner> diffusion_model;
+     std::shared_ptr<DiffusionModelRunner> high_noise_diffusion_model;
+diff --git a/src/pipeline/image.cpp b/src/pipeline/image.cpp
+index c9e1ff1..7398ee4 100644
+--- a/src/pipeline/image.cpp
++++ b/src/pipeline/image.cpp
+@@ -440,8 +440,40 @@ namespace sd::pipeline {
+         sd->compute_ip_adapter_tokens(sd_img_gen_params->ip_adapter_image, sd_img_gen_params->ip_adapter_strength);
+         int64_t prepare_start_ms         = ggml_time_ms();
+         condition_params.zero_out_masked = false;
+-        auto cond                        = sd->cond_stage_model->get_learned_condition(sd->n_threads,
+-                                                                                       condition_params);
++        const bool may_cache             = sd_fast_kernel_enabled("LOCALDREAM_FAST_COND") && sd_img_gen_params->lora_count == 0 &&
++                               sd->generation_extensions.empty() && latents->ref_images.empty();
++        if (!may_cache) {
++            sd->condition_cache.clear();
++        }
++        auto encode = [&](bool last_prompt) {
++            const std::string key = std::to_string(condition_params.clip_skip) + "," + std::to_string(condition_params.width) + "," +
++                                    std::to_string(condition_params.height) + "," + std::to_string(condition_params.zero_out_masked) + "," +
++                                    condition_params.text;
++            auto& cache = sd->condition_cache;
++            if (may_cache) {
++                for (auto it = cache.begin(); it != cache.end(); ++it) {
++                    if (it->first == key) {
++                        LOG_INFO("[timing] conditioning: same prompt as before, text encoder not needed");
++                        cache.splice(cache.begin(), cache, it);
++                        return *it->second;
++                    }
++                }
++            }
++            if (last_prompt) {
++                sd->model_manager->begin_last_run(ModelComponent::Conditioner);
++            }
++            auto result = sd->cond_stage_model->get_learned_condition(sd->n_threads, condition_params);
++            sd->model_manager->end_last_run();
++            if (may_cache && !result.empty()) {
++                constexpr size_t MAX_ENTRIES = 4;
++                cache.emplace_front(key, std::make_shared<const SDCondition>(result));
++                if (cache.size() > MAX_ENTRIES) {
++                    cache.pop_back();
++                }
++            }
++            return result;
++        };
++        auto cond = encode(!request->use_uncond && !request->use_high_noise_uncond && !request->use_img_uncond);
+         if (cond.c_concat.empty() && ref_image_params.pass_to_dit) {
+             cond.c_concat = latents->concat_latent;  // TODO: optimize
+         }
+@@ -468,8 +500,7 @@ namespace sd::pipeline {
+                 }
+                 condition_params.text            = request->negative_prompt;
+                 condition_params.zero_out_masked = zero_out_masked;
+-                uncond                           = sd->cond_stage_model->get_learned_condition(sd->n_threads,
+-                                                                                               condition_params);
++                uncond                           = encode(!request->use_img_uncond);
+             }
+             if (uncond.c_concat.empty() && ref_image_params.pass_to_dit) {
+                 uncond.c_concat = latents->concat_latent;  // TODO: optimize
+@@ -824,6 +855,13 @@ namespace sd::pipeline {
+ 
+         std::vector<sd::Tensor<float>> final_latents;
+         int64_t denoise_start = ggml_time_ms();
++        struct GenerationEnd {
++            StableDiffusionGGML* sd;
++            ~GenerationEnd() {
++                sd->sampling_last_image = false;
++                sd->model_manager->finish_generation();
++            }
++        } generation_end{sd};
+         for (int b = 0; b < request.batch_count; b++) {
+             sd_cancel_mode_t cancel = sd->get_cancel_flag();
+             if (cancel == SD_CANCEL_ALL) {
+@@ -845,6 +883,8 @@ namespace sd::pipeline {
+             sd->sampler_rng->manual_seed(cur_seed);
+             sd::Tensor<float> noise = sd::randn_like<float>(latents.init_latent, sd->rng);
+ 
++            sd->sampling_last_image = b + 1 == request.batch_count && !request.hires.enabled;
++
+             sd::Tensor<float> x_0 = sd->sample(sd->diffusion_model,
+                                                true,
+                                                latents.init_latent,

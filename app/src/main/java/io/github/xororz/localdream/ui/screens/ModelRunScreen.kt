@@ -1909,6 +1909,7 @@ fun ModelRunScreen(
             checkBackendHealth(
                 backendState = BackendService.backendState,
                 servingModelId = BackendService.servingModelId,
+                packingPercent = BackendService.packingPercent,
                 expectedModelId = modelId,
                 onHealthy = {
                     isCheckingBackend = false
@@ -3530,9 +3531,11 @@ fun ModelRunScreen(
     }
 
     BlockingProgressOverlay(visible = isCheckingBackend) {
+        val packingPercent by BackendService.packingPercent.collectAsState()
         ContainedLoadingIndicator()
         Text(
-            text = stringResource(R.string.loading_model),
+            text = packingPercent?.let { stringResource(R.string.packing_model, it) }
+                ?: stringResource(R.string.loading_model),
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurface,
         )
