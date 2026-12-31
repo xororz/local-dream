@@ -1,0 +1,84 @@
+diff --git a/src/model/diffusion/anima.hpp b/src/model/diffusion/anima.hpp
+index 9822e63..a2bfcbd 100644
+--- a/src/model/diffusion/anima.hpp
++++ b/src/model/diffusion/anima.hpp
+@@ -57,11 +57,34 @@ namespace Anima {
+         }
+     };
+ 
+-    __STATIC_INLINE__ ggml_tensor* apply_gate(ggml_context* ctx,
+-                                              ggml_tensor* x,
+-                                              ggml_tensor* gate) {
+-        gate = ggml_reshape_3d(ctx, gate, gate->ne[0], 1, gate->ne[1]);  // [N, 1, C]
+-        return ggml_mul(ctx, x, gate);
++    __STATIC_INLINE__ ggml_tensor* gated_residual(GGMLRunnerContext* ctx,
++                                                  ggml_tensor* base,
++                                                  ggml_tensor* x,
++                                                  ggml_tensor* gate) {
++        gate = ggml_reshape_3d(ctx->ggml_ctx, gate, gate->ne[0], 1, gate->ne[1]);  // [N, 1, C]
++        return Flux::gated_residual(ctx, base, x, gate);
++    }
++
++    // LayerNorm without affine parameters followed by x * (1 + scale) + shift.
++    // One op where the backend has it, the separate norm/mul/add ops otherwise.
++    __STATIC_INLINE__ ggml_tensor* norm_modulate(GGMLRunnerContext* ctx,
++                                                 const std::shared_ptr<LayerNorm>& norm,
++                                                 ggml_tensor* x,
++                                                 ggml_tensor* shift,
++                                                 ggml_tensor* scale,
++                                                 float eps) {
++        if (ctx->backend != nullptr && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
++            scale->type == GGML_TYPE_F32 && shift->type == GGML_TYPE_F32 &&
++            scale->ne[0] == x->ne[0] && shift->ne[0] == x->ne[0]) {
++            auto s   = ggml_reshape_3d(ctx->ggml_ctx, scale, scale->ne[0], 1, scale->ne[1]);  // [N, 1, C]
++            auto b   = ggml_reshape_3d(ctx->ggml_ctx, shift, shift->ne[0], 1, shift->ne[1]);  // [N, 1, C]
++            auto out = ggml_norm_modulate(ctx->ggml_ctx, x, s, b, eps);
++            if (ggml_backend_supports_op(ctx->backend, out)) {
++                return out;
++            }
++        }
++        x = norm->forward(ctx, x);
++        return Flux::modulate(ctx->ggml_ctx, x, shift, scale);
+     }
+ 
+     struct XEmbedder : public GGMLBlock {
+@@ -127,8 +150,7 @@ namespace Anima {
+             auto scale      = emb_chunks[1];
+             auto gate       = emb_chunks[2];
+ 
+-            auto x = norm->forward(ctx, hidden_states);
+-            x      = Flux::modulate(ctx->ggml_ctx, x, shift, scale);
++            auto x = norm_modulate(ctx, norm, hidden_states, shift, scale, 1e-6f);
+ 
+             return {x, gate};
+         }
+@@ -167,9 +189,7 @@ namespace Anima {
+             auto shift      = emb_chunks[0];
+             auto scale      = emb_chunks[1];
+ 
+-            auto x = norm->forward(ctx, hidden_states);
+-            x      = Flux::modulate(ctx->ggml_ctx, x, shift, scale);
+-            return x;
++            return norm_modulate(ctx, norm, hidden_states, shift, scale, 1e-6f);
+         }
+     };
+ 
+@@ -441,15 +461,15 @@ namespace Anima {
+ 
+             auto [normed1, gate1] = norm1->forward(ctx, hidden_states, embedded_timestep, temb);
+             auto h                = attn1->forward(ctx, normed1, nullptr, image_pe, image_pe);
+-            hidden_states         = ggml_add(ctx->ggml_ctx, hidden_states, apply_gate(ctx->ggml_ctx, h, gate1));
++            hidden_states         = gated_residual(ctx, hidden_states, h, gate1);
+ 
+             auto [normed2, gate2] = norm2->forward(ctx, hidden_states, embedded_timestep, temb);
+             h                     = attn2->forward(ctx, normed2, encoder_hidden_states, nullptr, nullptr);
+-            hidden_states         = ggml_add(ctx->ggml_ctx, hidden_states, apply_gate(ctx->ggml_ctx, h, gate2));
++            hidden_states         = gated_residual(ctx, hidden_states, h, gate2);
+ 
+             auto [normed3, gate3] = norm3->forward(ctx, hidden_states, embedded_timestep, temb);
+             h                     = mlp->forward(ctx, normed3);
+-            hidden_states         = ggml_add(ctx->ggml_ctx, hidden_states, apply_gate(ctx->ggml_ctx, h, gate3));
++            hidden_states         = gated_residual(ctx, hidden_states, h, gate3);
+ 
+             return hidden_states;
+         }

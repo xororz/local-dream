@@ -1,0 +1,26 @@
+diff --git a/src/ggml-hexagon/htp/main.c b/src/ggml-hexagon/htp/main.c
+index f295ceb..301342b 100644
+--- a/src/ggml-hexagon/htp/main.c
++++ b/src/ggml-hexagon/htp/main.c
+@@ -1105,6 +1105,9 @@ static int proc_op_req(struct htp_ops_context * octx, struct htp_buf_desc * bufs
+             dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3]);
+     }
+ 
++    // DMA writes to DDR bypass the cache. An older tensor may have left dirty lines in the memory of the outputs: rows
++    // that no op has read were never cleaned. They would be written back later, over what the DMA has written.
++    htp_tensor_flush_all(octx->ctx, octx->dsts, HTP_OP_MAX_OUTPUTS);
+     htp_tensor_dirty_all(octx->ctx, octx->dsts, HTP_OP_MAX_OUTPUTS);
+ 
+     htp_mdev_group_barrier(octx);
+diff --git a/src/ggml-hexagon/htp/vsa-ops.c b/src/ggml-hexagon/htp/vsa-ops.c
+index 5f0edcd..7e87ae8 100644
+--- a/src/ggml-hexagon/htp/vsa-ops.c
++++ b/src/ggml-hexagon/htp/vsa-ops.c
+@@ -594,5 +594,7 @@ int op_vsa(struct htp_ops_context * op) {
+             vsa_bank(&a, batch);
+         }
+     }
++    // The scratch memory is an input, so nobody knows that these lines are dirty. DMA could write a later tensor there.
++    hex_l2flush(a.maxima, (uint8_t *) (a.sums + BLOCK * n) - (uint8_t *) a.maxima);
+     return HTP_STATUS_OK;
+ }

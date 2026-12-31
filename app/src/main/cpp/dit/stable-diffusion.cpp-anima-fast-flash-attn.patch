@@ -1,0 +1,120 @@
+diff --git a/src/core/ggml_extend.cpp b/src/core/ggml_extend.cpp
+index 3c98cc4..8a085ec 100644
+--- a/src/core/ggml_extend.cpp
++++ b/src/core/ggml_extend.cpp
+@@ -531,6 +531,42 @@ ggml_tensor* ggml_ext_cast_f32(ggml_context* ctx, ggml_backend_t backend, ggml_t
+     }
+ }
+ 
++// Flash attention on q, k and v as they come out of the linear layers: the kernel reads them through
++// the permuted views and converts to f16 itself. nullptr if the backend has no such kernel.
++// Shapes as in ggml_ext_attention_ext(), one batch only.
++static ggml_tensor* ggml_ext_flash_attn_fast(ggml_context* ctx,
++                                             ggml_backend_t backend,
++                                             ggml_tensor* q,
++                                             ggml_tensor* k,
++                                             ggml_tensor* v,
++                                             int64_t n_head,
++                                             bool skip_reshape) {
++    const int64_t d_head = skip_reshape ? v->ne[0] : q->ne[0] / n_head;
++    const int64_t L_q    = q->ne[1];
++    const int64_t L_k    = k->ne[1];
++    if (!ggml_is_contiguous(q) || !ggml_is_contiguous(k) || !ggml_is_contiguous(v) ||
++        ggml_nelements(q) != d_head * n_head * L_q || ggml_nelements(k) != d_head * n_head * L_k ||
++        ggml_nelements(v) != d_head * n_head * L_k) {
++        return nullptr;
++    }
++    auto split_heads = [&](ggml_tensor* x, int64_t L) {
++        return ggml_permute(ctx, ggml_reshape_3d(ctx, x, d_head, n_head, L), 0, 2, 1, 3);  // [n_head, L, d_head]
++    };
++    if (!skip_reshape) {
++        q = split_heads(q, L_q);
++        k = split_heads(k, L_k);
++    }
++    v = split_heads(v, L_k);
++
++    auto out = ggml_flash_attn_ext(ctx, q, k, v, nullptr, 1.0f / sqrtf((float)d_head), 0, 0);
++    ggml_flash_attn_ext_set_prec(out, GGML_PREC_F32);
++    ggml_flash_attn_ext_set_fast(out, true);
++    if (!ggml_backend_supports_op(backend, out)) {
++        return nullptr;
++    }
++    return ggml_reshape_3d(ctx, out, d_head * n_head, L_q, 1);
++}
++
+ ggml_tensor* ggml_ext_attention_ext(ggml_context* ctx,
+                                     ggml_backend_t backend,
+                                     ggml_tensor* q,
+@@ -540,7 +576,15 @@ ggml_tensor* ggml_ext_attention_ext(ggml_context* ctx,
+                                     ggml_tensor* mask,
+                                     bool skip_reshape,
+                                     bool flash_attn,
+-                                    float kv_scale) {  // avoid overflow
++                                    float kv_scale,  // avoid overflow
++                                    bool fast_kernel) {
++    if (fast_kernel && flash_attn && mask == nullptr && kv_scale == 1.0f && backend != nullptr) {
++        ggml_tensor* out = ggml_ext_flash_attn_fast(ctx, backend, q, k, v, n_head, skip_reshape);
++        if (out != nullptr) {
++            return out;
++        }
++    }
++
+     int64_t L_q;
+     int64_t L_k;
+     int64_t C;
+diff --git a/src/core/ggml_extend.h b/src/core/ggml_extend.h
+index 672b9b0..fb591bc 100644
+--- a/src/core/ggml_extend.h
++++ b/src/core/ggml_extend.h
+@@ -216,7 +216,8 @@ ggml_tensor* ggml_ext_attention_ext(ggml_context* ctx,
+                                     ggml_tensor* mask = nullptr,
+                                     bool skip_reshape = false,
+                                     bool flash_attn   = false,
+-                                    float kv_scale    = 1.0f);
++                                    float kv_scale    = 1.0f,
++                                    bool fast_kernel  = false);
+ 
+ ggml_tensor* ggml_ext_layer_norm(ggml_context* ctx,
+                                  ggml_tensor* x,
+diff --git a/src/model/diffusion/anima.hpp b/src/model/diffusion/anima.hpp
+index 1f29cdb..efb5e92 100644
+--- a/src/model/diffusion/anima.hpp
++++ b/src/model/diffusion/anima.hpp
+@@ -74,13 +74,14 @@ namespace Anima {
+         bool modulate = fast_kernel_enabled("LOCALDREAM_FAST_MODULATE");  // LayerNorm + modulate, gates
+         bool qknorm   = fast_kernel_enabled("LOCALDREAM_FAST_QKNORM");    // DMA kernel for the op of rope
+         bool gelu     = fast_kernel_enabled("LOCALDREAM_FAST_GELU");      // GELU in the ConvRot matmul
++        bool attn     = fast_kernel_enabled("LOCALDREAM_FAST_ATTN");      // flash attention that takes f32 views
+     };
+ 
+     // Read once per process: the app restarts the backend when a setting changes.
+     __STATIC_INLINE__ const FastKernels& fast_kernels() {
+         static const FastKernels kernels = [] {
+             FastKernels k;
+-            LOG_INFO("anima fast kernels: rope=%d modulate=%d qknorm=%d gelu=%d", k.rope, k.modulate, k.qknorm, k.gelu);
++            LOG_INFO("anima fast kernels: rope=%d modulate=%d qknorm=%d gelu=%d attn=%d", k.rope, k.modulate, k.qknorm, k.gelu, k.attn);
+             return k;
+         }();
+         return kernels;
+@@ -321,7 +322,9 @@ namespace Anima {
+                                                      num_heads,
+                                                      nullptr,
+                                                      true,
+-                                                     ctx->flash_attn_enabled);
++                                                     ctx->flash_attn_enabled,
++                                                     1.0f,
++                                                     fast_kernels().attn);
+             } else {
+                 auto q_flat = ggml_reshape_3d(ctx->ggml_ctx, q4, head_dim * num_heads, L_q, N);
+                 auto k_flat = ggml_reshape_3d(ctx->ggml_ctx, k4, head_dim * num_heads, L_k, N);
+@@ -333,7 +336,9 @@ namespace Anima {
+                                                      num_heads,
+                                                      nullptr,
+                                                      false,
+-                                                     ctx->flash_attn_enabled);
++                                                     ctx->flash_attn_enabled,
++                                                     1.0f,
++                                                     fast_kernels().attn);
+             }
+ 
+             return out_proj->forward(ctx, attn_out);

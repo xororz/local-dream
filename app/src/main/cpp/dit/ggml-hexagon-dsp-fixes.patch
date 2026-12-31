@@ -1,0 +1,726 @@
+diff --git a/src/ggml-hexagon/ggml-hexagon.cpp b/src/ggml-hexagon/ggml-hexagon.cpp
+index e184933..7a5c873 100644
+--- a/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -107,6 +107,7 @@ static int opt_opbatch  = 1280; // max number of ops in a batch
+ static int opt_opqueue  = 32;   // max number of pending batches
+ static int opt_optrace  = 0;    // trace buffer size per thread (0 means default)
+ static int opt_oppoll   = 0;    // polling for batch completions
++static int opt_oplimit  = 120;  // seconds without any response after which the DSP counts as lost (0 = wait forever)
+ static int opt_opfusion = 1;    // enable/disable op fusion
+ 
+ enum ggml_hexagon_fusion_flags {
+@@ -962,7 +963,7 @@ static enum ggml_status ggml_backend_hexagon_buffer_init_tensor(ggml_backend_buf
+ 
+     tensor->extra = extra;
+     auto conv = sess->conv2d_weights.find(tensor);
+-    if (conv != sess->conv2d_weights.end()) {
++    if (conv != sess->conv2d_weights.end() && conv2d_weight_matches(tensor, conv->second)) {
+         extra->flags |= GGML_HEXAGON_TENSOR_CONV2D;
+         extra->conv_ic = conv->second.first;
+         extra->conv_oc = conv->second.second;
+@@ -2381,7 +2382,7 @@ static size_t ggml_backend_hexagon_buffer_type_get_alloc_size(ggml_backend_buffe
+         }
+     } else {
+         const auto conv = sess->conv2d_weights.find(t);
+-        if (conv != sess->conv2d_weights.end()) {
++        if (conv != sess->conv2d_weights.end() && conv2d_weight_matches(t, conv->second)) {
+             conv_ic = conv->second.first;
+             conv_oc = conv->second.second;
+         }
+@@ -3771,6 +3772,9 @@ void ggml_hexagon_session::flush_pending(bool all) {
+         return;
+     }
+ 
++    // Counted in waits and not with a clock, so that time in which this process was frozen does not count.
++    uint64_t waited_us = 0;
++
+     while (this->batch_rsp_seq < this->batch_req_seq) {
+         struct htp_opbatch_rsp rsp;
+         uint32_t               rsp_size;
+@@ -3784,7 +3788,11 @@ void ggml_hexagon_session::flush_pending(bool all) {
+ 
+         int err = dspqueue_read(this->queue, &flags, 1, &n_dbufs, &dbuf, sizeof(rsp), &rsp_size, (uint8_t *) &rsp, timeo);
+         if (err == AEE_EEXPIRED || err == AEE_EWOULDBLOCK) {
+-            continue;
++            waited_us += err == AEE_EEXPIRED ? timeo : 0;
++            if (opt_oplimit <= 0 || waited_us < (uint64_t) opt_oplimit * 1000000) {
++                continue;
++            }
++            GGML_LOG_ERROR("ggml-hex: %s no response for %d seconds\n", this->c_name(), opt_oplimit);
+         }
+ 
+         if (err != 0) {
+@@ -3813,6 +3821,8 @@ void ggml_hexagon_session::flush_pending(bool all) {
+             }
+         }
+ 
++        waited_us = 0;
++
+         op_queue->pop(rsp, dbuf);
+ 
+         GGML_ASSERT(rsp.seq == this->batch_rsp_seq + 1);
+@@ -8343,6 +8353,9 @@ static void * ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, cons
+     if (strcmp(name, "ggml_backend_hexagon_dev_get_vmem") == 0) {
+         return (void *) ggml_backend_hexagon_dev_get_vmem;
+     }
++    if (strcmp(name, "ggml_backend_hexagon_remember_weight") == 0) {
++        return (void *) ggml_backend_hexagon_remember_weight;
++    }
+     if (strcmp(name, "ggml_backend_hexagon_buffer_park") == 0) {
+         return (void *) ggml_backend_hexagon_buffer_park;
+     }
+@@ -8506,6 +8519,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     const char * str_opbatch  = getenv("GGML_HEXAGON_OPBATCH");
+     const char * str_opqueue  = getenv("GGML_HEXAGON_OPQUEUE");
+     const char * str_oppoll   = getenv("GGML_HEXAGON_OPPOLL");
++    const char * str_oplimit  = getenv("GGML_HEXAGON_OPLIMIT");
+     const char * str_opfusion = getenv("GGML_HEXAGON_OPFUSION");
+     const char * str_opfilter = getenv("GGML_HEXAGON_OPFILTER");
+     const char * str_profile  = getenv("GGML_HEXAGON_PROFILE");
+@@ -8563,6 +8577,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     opt_opqueue   = str_opqueue  ? strtoul(str_opqueue, NULL, 0)          : opt_opqueue;
+     opt_optrace   = str_optrace  ? strtoul(str_optrace, NULL, 0)          : (opt_opbatch * 256);
+     opt_oppoll    = str_oppoll   ? strtoul(str_oppoll,  NULL, 0)          : opt_oppoll;
++    opt_oplimit   = str_oplimit  ? atoi(str_oplimit)                      : opt_oplimit;
+     opt_opfusion  = str_opfusion ? atoi(str_opfusion)                     : opt_opfusion;
+     opt_profile   = str_profile  ? atoi(str_profile)                      : 0;
+     opt_etm       = str_etm      ? atoi(str_etm)                          : 0;
+diff --git a/src/ggml-hexagon/htp/concat-ops.c b/src/ggml-hexagon/htp/concat-ops.c
+index 62bd532..5dead2b 100644
+--- a/src/ggml-hexagon/htp/concat-ops.c
++++ b/src/ggml-hexagon/htp/concat-ops.c
+@@ -272,7 +272,8 @@ static void concat_rows(unsigned int nth, unsigned int ith, void * data) {
+             src = src1;
+         }
+         const uint8_t * src_ptr = (const uint8_t *) src->data + i[3] * src->nb[3] + i[2] * src->nb[2] + i[1] * src->nb[1];
+-        if (r + 1 < end_row && bytes0 < 65536) {
++        // Not behind the last row of src: a prefetch that starts outside of the mapping is a fault.
++        if (r + 1 < end_row && i[1] + 1 < src->ne[1] && bytes0 < 65536) {
+             hex_l2fetch(src_ptr + src->nb[1], bytes0, bytes0, 1);
+         }
+         if (type_size == 4) {
+diff --git a/src/ggml-hexagon/htp/conv2d-ops.c b/src/ggml-hexagon/htp/conv2d-ops.c
+index f3e5e8f..c582227 100644
+--- a/src/ggml-hexagon/htp/conv2d-ops.c
++++ b/src/ggml-hexagon/htp/conv2d-ops.c
+@@ -107,6 +107,22 @@ static inline void conv2d_upscale2_row_f16(__fp16 * dst, const __fp16 * src,
+     }
+ }
+ 
++// A load or store in DDR can take a TLB miss, and a qf32 value that is live in a
++// register then does not always survive it (seen on v75 when all hardware
++// threads are busy: one vector of the output is wrong). Memory access and
++// arithmetic are therefore kept apart: load, conv2d_fence_*(), compute, fence, store.
++static inline void conv2d_fence(void) {
++    asm volatile("" ::: "memory");
++}
++
++static inline void conv2d_fence_2(HVX_Vector * a, HVX_Vector * b) {
++    asm volatile("" : "+v"(*a), "+v"(*b) :: "memory");
++}
++
++static inline void conv2d_fence_3(HVX_Vector * a, HVX_Vector * b, HVX_Vector * c) {
++    asm volatile("" : "+v"(*a), "+v"(*b), "+v"(*c) :: "memory");
++}
++
+ static void conv2d_push_halo_group(
+         const struct conv2d_prepare_state * st,
+         dma_queue * q,
+@@ -262,9 +278,16 @@ static void conv2d_prepare_upscale_group_direct(
+     const uint32_t n_pairs = st->group_channels / 2;
+     const uint32_t x_parity = (uint32_t) st->sx0 & 1u;
+ 
++    const uint32_t iy_first = (uint32_t) st->sy0 / 2u;
++    const uint32_t iy_count = (uint32_t) (st->sy0 + (int32_t) st->halo_h - 1) / 2u - iy_first + 1u;
++    const uint32_t row_bytes = (st->x_tiles * (HTP_CONV2D_TILE_W / 2u) + 2u) * sizeof(float);
+     for (uint32_t cp = 0; cp < n_pairs; ++cp) {
+         const uint32_t c0 = channel_first + 2 * cp;
+         const uint32_t c1 = c0 + 1;
++        for (uint32_t c = cp == 0 ? c0 : c0 + 2; c < c0 + 4 && c < channel_first + st->group_channels; ++c) {
++            hex_l2fetch(st->src + ((size_t) c * st->src_h + iy_first) * st->src_w + (uint32_t) st->sx0 / 2u,
++                        row_bytes, st->src_w * sizeof(float), iy_count);
++        }
+         for (uint32_t sy = 0; sy < st->halo_h; ++sy) {
+             const uint32_t iy = (uint32_t) (st->sy0 + (int32_t) sy) / 2u;
+             const float * row0 = st->src + ((size_t) c0 * st->src_h + iy) * st->src_w;
+@@ -272,8 +295,9 @@ static void conv2d_prepare_upscale_group_direct(
+             for (uint32_t tx = 0; tx < st->x_tiles; ++tx) {
+                 const uint32_t logical_x = (uint32_t) st->sx0 + tx * HTP_CONV2D_TILE_W;
+                 const uint32_t ix = logical_x / 2u;
+-                const HVX_Vector in0 = hvx_vmemu(row0 + ix);
+-                const HVX_Vector in1 = hvx_vmemu(row1 + ix);
++                HVX_Vector in0 = hvx_vmemu(row0 + ix);
++                HVX_Vector in1 = hvx_vmemu(row1 + ix);
++                conv2d_fence_2(&in0, &in1);
+                 const HVX_VectorPair dup0 = Q6_W_vshuff_VVR(in0, in0, -4);
+                 const HVX_VectorPair dup1 = Q6_W_vshuff_VVR(in1, in1, -4);
+                 HVX_Vector x00 = conv2d_upscale2_shift(
+@@ -293,6 +317,7 @@ static void conv2d_prepare_upscale_group_direct(
+                     hvx_vec_f32_to_f16_shuff(x00, x01),
+                     hvx_vec_f32_to_f16_shuff(x10, x11),
+                     hvx_vec_f32_to_f16_shuff(x20, x21));
++                conv2d_fence();
+             }
+         }
+     }
+@@ -625,11 +650,11 @@ static inline struct conv2d_store_state conv2d_make_store_state(
+     };
+ }
+ 
+-static inline HVX_Vector conv2d_dup_up_residual(
++// First source value of a row of the doubled residual (x = 0 is column x0).
++static inline const float * conv2d_dup_up_row(
+         const struct conv2d_store_state * st,
+         uint32_t channel,
+-        uint32_t y,
+-        uint32_t x) {
++        uint32_t y) {
+     const uint32_t global_channel = st->channel_offset + channel;
+     const uint32_t source_channel = st->residual_factor_t == 2
+         ? global_channel * st->residual_channel_ratio + (st->residual_frame & 1u) * (st->residual_channel_ratio - 1u)
+@@ -644,7 +669,21 @@ static inline HVX_Vector conv2d_dup_up_residual(
+ static inline HVX_Vector conv2d_dup_up_residual(const float * row, uint32_t tx) {
+     const HVX_Vector input = hvx_vmemu(row + (tx & ~1u) * (HTP_CONV2D_TILE_W / 2u));
+     const HVX_VectorPair duplicated = Q6_W_vshuff_VVR(input, input, -4);
+-    return Q6_V_lo_W(duplicated);
++    return (tx & 1u) ? Q6_V_hi_W(duplicated) : Q6_V_lo_W(duplicated);
++}
++
++// Bring the source of n_rows output rows of one channel into the L2 cache.
++static inline void conv2d_dup_up_prefetch(
++        const struct conv2d_store_state * st,
++        uint32_t channel,
++        uint32_t y,
++        uint32_t n_rows) {
++    const uint32_t n_planes = st->residual_factor_t == 2 ? 1u : 2u;
++    for (uint32_t i = 0; i < n_planes && i < n_rows; ++i) {
++        hex_l2fetch(conv2d_dup_up_row(st, channel, y + i),
++                    (st->valid_w + 1u) / 2u * sizeof(float),
++                    st->residual_w * sizeof(float), (n_rows - i + 1u) / 2u);
++    }
+ }
+ 
+ static void conv2d_store_output_f16_worker(unsigned int nth, unsigned int ith, void * data) {
+@@ -765,7 +804,20 @@ static void conv2d_store_output_worker(unsigned int nth, unsigned int ith, void
+                                 st->ow * sizeof(float), rows);
+                 }
+             }
++            if (dup_up_residual) {
++                // this pair, unless the one before has asked for it, and the next
++                for (uint32_t c = pair == pair_first ? channel : channel + 2u;
++                     c < hex_smin(channel + 4u, hex_smin(2u * pair_last, st->oc)); ++c) {
++                    conv2d_dup_up_prefetch(st, c, st->y0, st->tile_h);
++                }
++            }
+             for (uint32_t oy = 0; oy < st->tile_h; ++oy) {
++                const float * dup0 = NULL;
++                const float * dup1 = NULL;
++                if (dup_up_residual) {
++                    dup0 = conv2d_dup_up_row(st, channel, st->y0 + oy);
++                    dup1 = conv2d_dup_up_row(st, channel + 1u, st->y0 + oy);
++                }
+                 if (residual0 && (oy & 3u) == 0 && oy + 4u < st->tile_h) {
+                     const uint32_t rows = hex_smin(st->tile_h - oy - 4u, 4u);
+                     hex_l2fetch(residual0 + (size_t) (oy + 4u) * st->ow,
+@@ -780,7 +832,7 @@ static void conv2d_store_output_worker(unsigned int nth, unsigned int ith, void
+                         st->valid_w - tx * HTP_CONV2D_TILE_W,
+                         HTP_CONV2D_TILE_W);
+                     const uint32_t mt = oy * st->x_tiles + tx;
+-                    const HVX_Vector * tile = (const HVX_Vector *)
++                    HVX_Vector t = ((const HVX_Vector *)
+                         (st->c + ((size_t) nt * st->m_tiles + mt) *
+                          HTP_MM_HMX_TILE_N_ELMS))[rp];
+                     float * dst = st->dst + (size_t) channel * plane +
+@@ -791,32 +843,33 @@ static void conv2d_store_output_worker(unsigned int nth, unsigned int ith, void
+                     HVX_Vector res0 = zero;
+                     HVX_Vector res1 = zero;
+                     if (dup_up_residual) {
+-                        row0 = hvx_vec_add_f32_f32(
+-                            row0, conv2d_dup_up_residual(
+-                                st, channel, st->y0 + oy,
+-                                st->x0 + tx * HTP_CONV2D_TILE_W));
++                        res0 = conv2d_dup_up_residual(dup0, tx);
++                        if (two) {
++                            res1 = conv2d_dup_up_residual(dup1, tx);
++                        }
+                     } else if (direct_residual) {
+-                        row0 = hvx_vec_add_f32_f32(
+-                            row0, hvx_vmemu(st->residual + (dst - st->dst)));
++                        res0 = hvx_vmemu(st->residual + (dst - st->dst));
++                        if (two) {
++                            res1 = hvx_vmemu(st->residual + (dst1 - st->dst));
++                        }
+                     }
++                    conv2d_fence_3(&t, &res0, &res1);
++                    const HVX_VectorPair rows = hvx_vec_f16_to_f32_shuff(t);
++                    HVX_Vector row0 = hvx_vec_add_f32_f32(Q6_V_lo_W(rows), bias0);
++                    HVX_Vector row1 = hvx_vec_add_f32_f32(Q6_V_hi_W(rows), bias1);
++                    if (dup_up_residual || direct_residual) {
++                        row0 = hvx_vec_add_f32_f32(row0, res0);
++                        row1 = hvx_vec_add_f32_f32(row1, res1);
++                    }
++                    conv2d_fence_2(&row0, &row1);
++
+                     if (valid_count == HTP_CONV2D_TILE_W &&
+                         ((uintptr_t) dst & 127u) == 0) {
+                         Q6_vmem_QRIV_nt(all, (HVX_Vector *) dst, row0);
+                     } else {
+                         hvx_vec_store_u(dst, valid_count * sizeof(float), row0);
+                     }
+-                    if (channel + 1 < st->oc) {
+-                        float * dst1 = dst + (size_t) st->oh * st->ow;
+-                        HVX_Vector row1 = hvx_vec_add_f32_f32(Q6_V_hi_W(rows), bias1);
+-                        if (dup_up_residual) {
+-                            row1 = hvx_vec_add_f32_f32(
+-                                row1, conv2d_dup_up_residual(
+-                                    st, channel + 1u, st->y0 + oy,
+-                                    st->x0 + tx * HTP_CONV2D_TILE_W));
+-                        } else if (direct_residual) {
+-                            row1 = hvx_vec_add_f32_f32(
+-                                row1, hvx_vmemu(st->residual + (dst1 - st->dst)));
+-                        }
++                    if (two) {
+                         if (valid_count == HTP_CONV2D_TILE_W &&
+                             ((uintptr_t) dst1 & 127u) == 0) {
+                             Q6_vmem_QRIV_nt(all, (HVX_Vector *) dst1, row1);
+diff --git a/src/ggml-hexagon/htp/hmx-queue.c b/src/ggml-hexagon/htp/hmx-queue.c
+index c369d3d..f1a9674 100644
+--- a/src/ggml-hexagon/htp/hmx-queue.c
++++ b/src/ggml-hexagon/htp/hmx-queue.c
+@@ -48,6 +48,9 @@ static inline void hmx_queue_process(hmx_queue_t q, bool* killed) {
+                     hmx_lock(q);
+                     htp_trace_event_start(q->trace, HTP_TRACE_EVT_HMX_COMP, ir);
+                     d->func(d->data);
++                    // The HMX may finish its stores on its own time: wait for them before the job counts as done and
++                    // other threads read the result. Upstream does the same.
++                    asm volatile("syncht" ::: "memory");
+                     htp_trace_event_stop(q->trace, HTP_TRACE_EVT_HMX_COMP, ir);
+                     break;
+             }
+diff --git a/src/ggml-hexagon/htp/hmx-w4a8-gemm.c b/src/ggml-hexagon/htp/hmx-w4a8-gemm.c
+index 4c1bc01..9a1e431 100644
+--- a/src/ggml-hexagon/htp/hmx-w4a8-gemm.c
++++ b/src/ggml-hexagon/htp/hmx-w4a8-gemm.c
+@@ -121,12 +121,18 @@ static inline HVX_Vector scale_value(HVX_Vector value, HVX_Vector scale,
+     return hvx_vec_mul_f32_f32(Q6_Vsf_equals_Vw(value), scale);
+ }
+ 
++static inline __attribute__((always_inline)) void read_slices(HVX_Vector *slices, const uint8_t *v) {
++    #pragma unroll
++    for (unsigned i = 0; i < NSLICES; ++i) {
++        slices[i] = *(const HVX_Vector *)(v + i*SLICE_BYTES);
++    }
++}
++
+ // 32 columns of four rows, from the three byte slices. They become the upper bytes of 32-bit words, where the
+ // topmost one brings its sign along.
+-static inline __attribute__((always_inline)) void read_words(HVX_Vector *rows, const uint8_t *v) {
+-    const HVX_VectorPair lo = Q6_Wb_vshuffoe_VbVb(*(const HVX_Vector *)v, Q6_V_vzero());
+-    const HVX_VectorPair hi = Q6_Wb_vshuffoe_VbVb(*(const HVX_Vector *)(v+2*SLICE_BYTES),
+-                                                  *(const HVX_Vector *)(v+SLICE_BYTES));
++static inline __attribute__((always_inline)) void slices_to_words(HVX_Vector *rows, const HVX_Vector *slices) {
++    const HVX_VectorPair lo = Q6_Wb_vshuffoe_VbVb(slices[0], Q6_V_vzero());
++    const HVX_VectorPair hi = Q6_Wb_vshuffoe_VbVb(slices[2], slices[1]);
+     const HVX_VectorPair even = Q6_Wh_vshuffoe_VhVh(Q6_V_lo_W(hi), Q6_V_lo_W(lo));
+     const HVX_VectorPair odd = Q6_Wh_vshuffoe_VhVh(Q6_V_hi_W(hi), Q6_V_hi_W(lo));
+     rows[0] = Q6_V_lo_W(even);
+@@ -158,17 +164,25 @@ static inline __attribute__((always_inline)) void write_panel_swiglu_impl(
+         }
+         for (uint32_t c = 0; c < 2*half; ++c) {
+             const uint8_t *v = tile + (c/2)*TILE_BYTES + (c%2)*SLICE_BYTES/2;
+-            HVX_Vector gate[4], value[4], left[2], right[2], y[4];
+-            read_words(gate, v);
+-            read_words(value, v + half*TILE_BYTES);
+-            swiglu_four_rows(left, right, gate, value,
+-                             *(const HVX_Vector *)(p->scales + c*32), *(const HVX_Vector *)(p->correction + c*32),
+-                             *(const HVX_Vector *)(p->scales + p->second + c*32),
+-                             *(const HVX_Vector *)(p->correction + p->second + c*32), row_scale, packed ? PACKED_GATE_LOG2 : 0, table0, table1);
++            const HVX_Vector scale0 = *(const HVX_Vector *)(p->scales + c*32);
++            const HVX_Vector scale1 = *(const HVX_Vector *)(p->scales + p->second + c*32);
++            const HVX_Vector correction0 = *(const HVX_Vector *)(p->correction + c*32);
++            const HVX_Vector correction1 = *(const HVX_Vector *)(p->correction + p->second + c*32);
++            HVX_Vector slices[2*NSLICES], gate[4], value[4], left[2], right[2], y[4];
++            read_slices(slices, v);
++            read_slices(slices + NSLICES, v + half*TILE_BYTES);
++            hvx_fence_6(slices);
++            slices_to_words(gate, slices);
++            slices_to_words(value, slices + NSLICES);
++            swiglu_four_rows(left, right, gate, value, scale0, correction0, scale1, correction1, row_scale,
++                             packed ? PACKED_GATE_LOG2 : 0, table0, table1);
+             if (packed) {
+                 HVX_Vector *out = (HVX_Vector *)p->dst + (size_t)r*PACKED_VECTORS + 2*c;
+-                out[0] = f16x_to_f16(f16x_mul_xx(left[0], right[0]));
+-                out[1] = f16x_to_f16(f16x_mul_xx(left[1], right[1]));
++                y[0] = f16x_to_f16(f16x_mul_xx(left[0], right[0]));
++                y[1] = f16x_to_f16(f16x_mul_xx(left[1], right[1]));
++                hvx_fence_2(y);
++                out[0] = y[0];
++                out[1] = y[1];
+                 continue;
+             }
+             #pragma unroll
+@@ -177,6 +191,7 @@ static inline __attribute__((always_inline)) void write_panel_swiglu_impl(
+                 y[i] = Q6_V_lo_W(w);
+                 y[i+2] = Q6_V_hi_W(w);
+             }
++            hvx_fence_4(y);
+             float *dst = p->dst + (size_t)r*4*p->ld + c*32;
+             for (unsigned i = 0; i < valid; ++i) {
+                 *(HVX_Vector *)(dst + i*p->ld) = y[i];
+@@ -208,23 +223,34 @@ static inline __attribute__((always_inline)) void write_panel_impl(
+         for (unsigned i = 0; i < 4; ++i) {
+             row_scale[i] = hvx_vec_splat_f32(p->row_scales[r*4 + i]);
+         }
+-        for (uint32_t c = 0; c < cols; ++c) {
+-            const HVX_Vector scale = *(const HVX_Vector *)(p->scales + c*32);
+-            const HVX_Vector correction = *(const HVX_Vector *)(p->correction + c*32);
+-            float *dst = p->dst + (size_t)r*4*p->ld + c*32;
+-            HVX_Vector y[4];
+-            read_words(y, tile + (c/2)*TILE_BYTES + (c%2)*SLICE_BYTES/2);
++        for (uint32_t t = 0; t < cols/2; ++t) {
++            // The two halves of a tile together: there is no overlap between the steps.
++            HVX_Vector slices[2*NSLICES], scale[2], correction[2], y[8];
+             #pragma unroll
+-            for (unsigned i = 0; i < 4; ++i) {
+-                y[i] = scale_value(y[i], scale, row_scale[i], correction);
++            for (unsigned h = 0; h < 2; ++h) {
++                read_slices(slices + h*NSLICES, tile + t*TILE_BYTES + h*SLICE_BYTES/2);
++                scale[h] = *(const HVX_Vector *)(p->scales + t*64 + h*32);
++                correction[h] = *(const HVX_Vector *)(p->correction + t*64 + h*32);
+             }
+-            if (gelu) {
+-                // All four rows at once, so that the long dependency chains of the sigmoid overlap.
++            hvx_fence_6(slices);
++            #pragma unroll
++            for (unsigned h = 0; h < 2; ++h) {
++                slices_to_words(y + 4*h, slices + h*NSLICES);
+                 #pragma unroll
+                 for (unsigned i = 0; i < 4; ++i) {
++                    y[4*h + i] = scale_value(y[4*h + i], scale[h], row_scale[i], correction[h]);
++                }
++            }
++            if (gelu) {
++                // All rows at once, so that the long dependency chains of the sigmoid overlap.
++                #pragma unroll
++                for (unsigned i = 0; i < 8; ++i) {
+                     y[i] = gelu_quick(y[i]);
+                 }
+             }
++            hvx_fence_4(y);
++            hvx_fence_4(y + 4);
++            float *dst = p->dst + (size_t)r*4*p->ld + t*64;
+             if (valid == 4) {
+                 #pragma unroll
+                 for (unsigned i = 0; i < 4; ++i) {
+@@ -255,11 +281,26 @@ static void write_block_packed(const struct w4a8_panel *p, uint32_t b, uint32_t
+         const HVX_Vector row_scale02 = f16_splat_pair(s[0]*p->value_scale, s[2]*p->value_scale);
+         const HVX_Vector row_scale13 = f16_splat_pair(s[1]*p->value_scale, s[3]*p->value_scale);
+         #pragma unroll
+-        for (uint32_t c = 0; c < PACKED_COLS/32; ++c) {
+-            HVX_Vector y[4];
+-            read_words(y, tile + (c/2)*TILE_BYTES + (c%2)*SLICE_BYTES/2);
+-            *out++ = f16x_to_f16(f16x_mul_hh(swiglu_words_to_f16(y[0], y[2], correction[c], scales[c]), row_scale02));
+-            *out++ = f16x_to_f16(f16x_mul_hh(swiglu_words_to_f16(y[1], y[3], correction[c], scales[c]), row_scale13));
++        for (uint32_t t = 0; t < block_tiles; ++t) {
++            // The two halves of a tile together: there is no overlap between the steps.
++            HVX_Vector slices[2*NSLICES], y[4];
++            const HVX_Vector scale[2] = {scales[2*t], scales[2*t + 1]};
++            const HVX_Vector offset[2] = {correction[2*t], correction[2*t + 1]};
++            read_slices(slices, tile + t*TILE_BYTES);
++            read_slices(slices + NSLICES, tile + t*TILE_BYTES + SLICE_BYTES/2);
++            hvx_fence_6(slices);
++            #pragma unroll
++            for (unsigned h = 0; h < 2; ++h) {
++                HVX_Vector w[4];
++                slices_to_words(w, slices + h*NSLICES);
++                y[2*h] = f16x_to_f16(f16x_mul_hh(swiglu_words_to_f16(w[0], w[2], offset[h], scale[h]), row_scale02));
++                y[2*h + 1] = f16x_to_f16(f16x_mul_hh(swiglu_words_to_f16(w[1], w[3], offset[h], scale[h]), row_scale13));
++            }
++            hvx_fence_4(y);
++            #pragma unroll
++            for (unsigned i = 0; i < 4; ++i) {
++                *out++ = y[i];
++            }
+         }
+     }
+ }
+@@ -280,8 +321,9 @@ static void write_block_rope(const struct w4a8_panel *p, uint32_t b, uint32_t ro
+             const uint8_t *tile = p->digits + (((r+g)/16)*p->nt + b*block_tiles)*TILE_BYTES + ((r+g)%16)*128;
+             #pragma unroll
+             for (uint32_t c = 0; c < PACKED_COLS/32; ++c) {
+-                HVX_Vector y[4];
+-                read_words(y, tile + (c/2)*TILE_BYTES + (c%2)*SLICE_BYTES/2);
++                HVX_Vector slices[NSLICES], y[4];
++                read_slices(slices, tile + (c/2)*TILE_BYTES + (c%2)*SLICE_BYTES/2);
++                slices_to_words(y, slices);
+                 *in++ = swiglu_words_to_f16(y[0], y[2], correction[c], scales[c]);
+                 *in++ = swiglu_words_to_f16(y[1], y[3], correction[c], scales[c]);
+             }
+@@ -399,16 +441,23 @@ static void push_weights(dma_queue_t dma, uint8_t *dst, const uint8_t *b, uint32
+ static void load_norm_factor(HVX_Vector *factor, const float *scale, uint32_t k) {
+     const HVX_Vector one = hvx_vec_splat_f32(1.0f);
+     for (uint32_t i = 0; i < k/32; ++i) {
+-        const HVX_Vector f = hvx_vec_add_f32_f32(hvx_vmemu(scale + i*32), one);
+-        factor[i] = f16_from_f32_mul(f, f, one);
++        HVX_Vector v[2] = {hvx_vmemu(scale + i*32), one};
++        hvx_fence_2(v);
++        const HVX_Vector f = hvx_vec_add_f32_f32(v[0], v[1]);
++        v[0] = f16_from_f32_mul(f, f, one);
++        hvx_fence_2(v);
++        factor[i] = v[0];
+     }
+ }
+ 
+ static void load_norm_shift(HVX_Vector *shift, const float *values, uint32_t k) {
+     const HVX_Vector scale = hvx_vec_splat_f32(NORM_SCALE);
+     for (uint32_t i = 0; i < k/32; ++i) {
+-        const HVX_Vector v = hvx_vmemu(values + i*32);
+-        shift[i] = f16_from_f32_mul(v, v, scale);
++        HVX_Vector v[2] = {hvx_vmemu(values + i*32), scale};
++        hvx_fence_2(v);
++        v[0] = f16_from_f32_mul(v[0], v[0], v[1]);
++        hvx_fence_2(v);
++        shift[i] = v[0];
+     }
+ }
+ 
+diff --git a/src/ggml-hexagon/htp/hvx-f16x.h b/src/ggml-hexagon/htp/hvx-f16x.h
+index 569a740..8de73ac 100644
+--- a/src/ggml-hexagon/htp/hvx-f16x.h
++++ b/src/ggml-hexagon/htp/hvx-f16x.h
+@@ -23,7 +23,7 @@ static inline HVX_VectorPair f16x_mul_xx_f32(HVX_Vector a, HVX_Vector b) { retur
+ 
+ // Two F32 vectors times a scale to the even and the odd lanes of an F16 vector.
+ static inline HVX_Vector f16_from_f32_mul(HVX_Vector even, HVX_Vector odd, HVX_Vector scale) {
+-    return Q6_Vhf_vcvt_VsfVsf(Q6_Vsf_vmpy_VsfVsf(odd, scale), Q6_Vsf_vmpy_VsfVsf(even, scale));
++    return Q6_Vhf_vcvt_VsfVsf(Q6_Vsf_vmpy_VsfVsf(even, scale), Q6_Vsf_vmpy_VsfVsf(odd, scale));
+ }
+ 
+ // Sums of 32 lanes: start with zero, finish with f32x_to_f32().
+@@ -57,6 +57,19 @@ static inline HVX_VectorPair f32x_mul_hh(HVX_Vector a, HVX_Vector b) { return Q6
+ static inline HVX_Vector f32x_to_f32(HVX_Vector a) { return Q6_Vsf_equals_Vqf32(a); }
+ #endif
+ 
++// A load or store in DDR can take a TLB miss, and a qf32 value that is live in a register then does not always survive
++// it: seen before v79 as one wrong vector in some millions. Kernels that work on DDR directly keep access and arithmetic
++// apart: load, fence, compute up to F32 or F16, fence, store. The vectors are what the arithmetic starts from or ends with.
++static inline __attribute__((always_inline)) void hvx_fence_2(HVX_Vector *v) {
++    asm volatile("" : "+v"(v[0]), "+v"(v[1]) :: "memory");
++}
++static inline __attribute__((always_inline)) void hvx_fence_4(HVX_Vector *v) {
++    asm volatile("" : "+v"(v[0]), "+v"(v[1]), "+v"(v[2]), "+v"(v[3]) :: "memory");
++}
++static inline __attribute__((always_inline)) void hvx_fence_6(HVX_Vector *v) {
++    asm volatile("" : "+v"(v[0]), "+v"(v[1]), "+v"(v[2]), "+v"(v[3]), "+v"(v[4]), "+v"(v[5]) :: "memory");
++}
++
+ // The same two numbers in all even and in all odd lanes.
+ static inline HVX_Vector f16_splat_pair(float even, float odd) {
+     const __fp16 v[2] = {(__fp16) even, (__fp16) odd};
+diff --git a/src/ggml-hexagon/htp/hvx-qknorm-rope.h b/src/ggml-hexagon/htp/hvx-qknorm-rope.h
+index de762ac..c6a03ee 100644
+--- a/src/ggml-hexagon/htp/hvx-qknorm-rope.h
++++ b/src/ggml-hexagon/htp/hvx-qknorm-rope.h
+@@ -34,9 +34,22 @@ static inline void rope_table_group(HVX_Vector * table, const float * theta, uin
+             part[r][j + 2] = Q6_V_hi_W(p);
+         }
+     }
++    // theta is in DDR, see hvx_fence_2()
++    #pragma unroll
++    for (uint32_t r = 0; r < 4; ++r) {
++        hvx_fence_4(part[r]);
++    }
++    HVX_Vector out[8];
++    #pragma unroll
+     for (uint32_t i = 0; i < 4; ++i) {
+-        table[i]     = f16_from_f32_mul(part[0][i], part[2][i], one);
+-        table[i + 4] = f16_from_f32_mul(part[1][i], part[3][i], one);
++        out[i]     = f16_from_f32_mul(part[0][i], part[2][i], one);
++        out[i + 4] = f16_from_f32_mul(part[1][i], part[3][i], one);
++    }
++    hvx_fence_4(out);
++    hvx_fence_4(out + 4);
++    #pragma unroll
++    for (uint32_t i = 0; i < 8; ++i) {
++        table[i] = out[i];
+     }
+ }
+ 
+@@ -44,9 +57,14 @@ static inline void rope_table_group(HVX_Vector * table, const float * theta, uin
+ static inline void qknorm_weights(HVX_Vector * out, const float * weight) {
+     const HVX_Vector one = hvx_vec_splat_f32(1.0f);
+     for (uint32_t j = 0; j < PACKED_COLS / 64; ++j) {
+-        const HVX_VectorPair w = Q6_W_vdeal_VVR(hvx_vmemu(weight + 64 * j + 32), hvx_vmemu(weight + 64 * j), -4);
+-        out[2 * j]     = f16_from_f32_mul(Q6_V_lo_W(w), Q6_V_lo_W(w), one);
+-        out[2 * j + 1] = f16_from_f32_mul(Q6_V_hi_W(w), Q6_V_hi_W(w), one);
++        HVX_Vector v[2] = {hvx_vmemu(weight + 64 * j), hvx_vmemu(weight + 64 * j + 32)};
++        hvx_fence_2(v);
++        const HVX_VectorPair w = Q6_W_vdeal_VVR(v[1], v[0], -4);
++        v[0] = f16_from_f32_mul(Q6_V_lo_W(w), Q6_V_lo_W(w), one);
++        v[1] = f16_from_f32_mul(Q6_V_hi_W(w), Q6_V_hi_W(w), one);
++        hvx_fence_2(v);
++        out[2 * j]     = v[0];
++        out[2 * j + 1] = v[1];
+     }
+ }
+ 
+@@ -92,17 +110,26 @@ static inline void qknorm_rope_rows(HVX_Vector * out, const HVX_Vector * x, uint
+         for (uint32_t i = 0; i < 2; ++i) {
+             const HVX_Vector factor = hvx_vec_repl_f32(factors);
+             factors = Q6_V_vror_VR(factors, sizeof(float));
++            // out can be in DDR, see hvx_fence_2()
++            HVX_Vector in[4] = {x[i], x[i + 2], x[i + 4], x[i + 6]}, y[4];
++            hvx_fence_4(in);
+             #pragma unroll
+             for (uint32_t j = 0; j < 2; ++j) {
+-                const HVX_VectorPair p = Q6_W_vdeal_VVR(x[4 * j + 2 + i], x[4 * j + i], -4);
++                const HVX_VectorPair p = Q6_W_vdeal_VVR(in[2 * j + 1], in[2 * j], -4);
+                 const HVX_Vector a = f16x_to_f16(f16x_mul_xh(f16x_mul_hh(Q6_V_lo_W(p), factor), weight[2 * j]));
+                 const HVX_Vector b = f16x_to_f16(f16x_mul_xh(f16x_mul_hh(Q6_V_hi_W(p), factor), weight[2 * j + 1]));
+                 const HVX_Vector c = table[j], s = table[j + 2];
+                 const HVX_Vector even = f16x_to_f16(f16x_sub_xx(f16x_mul_hh(a, c), f16x_mul_hh(b, s)));
+                 const HVX_Vector odd  = f16x_to_f16(f16x_add_xx(f16x_mul_hh(a, s), f16x_mul_hh(b, c)));
+                 const HVX_VectorPair rows = Q6_Wh_vshuffoe_VhVh(odd, even);
+-                out[i * ROPE_ROW_VECTORS + j]       = Q6_V_lo_W(rows);
+-                out[(i + 2) * ROPE_ROW_VECTORS + j] = Q6_V_hi_W(rows);
++                y[j]     = Q6_V_lo_W(rows);
++                y[j + 2] = Q6_V_hi_W(rows);
++            }
++            hvx_fence_4(y);
++            #pragma unroll
++            for (uint32_t j = 0; j < 2; ++j) {
++                out[i * ROPE_ROW_VECTORS + j]       = y[j];
++                out[(i + 2) * ROPE_ROW_VECTORS + j] = y[j + 2];
+             }
+             table += 4;
+         }
+diff --git a/src/ggml-hexagon/htp/work-queue.c b/src/ggml-hexagon/htp/work-queue.c
+index bb73e20..14ec413 100644
+--- a/src/ggml-hexagon/htp/work-queue.c
++++ b/src/ggml-hexagon/htp/work-queue.c
+@@ -29,9 +29,8 @@ struct work_queue_task_s {
+ 
+ // internal structure kept in thread-local storage per instance of work queue
+ struct work_queue_s {
+-    atomic_uint        seqn;      // seqno used to detect new jobs
+-    atomic_uint        idx_read;  // Updated by producer (pop/reclaim)
+-    unsigned int       idx_write; // Updated by producer (push)
++    atomic_uint        seqn;      // bumped for every push and wakeup, used with the futex
++    atomic_uint        n_tasks;   // number of tasks pushed so far, task t lives in queue[(t - 1) & idx_mask]
+     uint32_t           idx_mask;
+     uint32_t           capacity;
+ 
+@@ -54,41 +53,43 @@ static void work_queue_thread(void * context) {
+ 
+     FARF(HIGH, "work-queue: thread %u started", me->id);
+ 
+-    unsigned int prev_seqn = 0;
++    // Tasks run one at a time: the producer waits for a task before it pushes the next one. A worker
++    // that a task needs can therefore never miss it, and a worker only ever has to look at the newest
++    // task. Which one it has seen last is counted here and not derived from seqn: that one also changes
++    // for a wakeup, so a worker could find the same task behind two different values, run it twice and
++    // take the barrier below zero. The producer then waits forever.
++    unsigned int last = 0;
+ 
+     while (!atomic_load_explicit(&q->killed, memory_order_relaxed)) {
+-        unsigned int seqn = atomic_load_explicit(&q->seqn, memory_order_acquire);
+-        if (seqn == prev_seqn) {
++        unsigned int seqn = atomic_load_explicit(&q->seqn,    memory_order_acquire);
++        unsigned int t    = atomic_load_explicit(&q->n_tasks, memory_order_acquire);
++        if (t == last) {
+             if (atomic_load_explicit(&q->active, memory_order_relaxed)) {
+                 hex_pause();
+             } else {
+-                qurt_futex_wait(&q->seqn, prev_seqn);
++                qurt_futex_wait(&q->seqn, seqn);
+             }
+             continue;
+         }
+ 
+-        prev_seqn = seqn;
++        last = t;
+ 
+-        // Process all active tasks in the queue
+-        unsigned int ir = atomic_load_explicit(&q->idx_read, memory_order_relaxed);
+-        unsigned int iw = q->idx_write;
++        struct work_queue_task_s * task = &q->queue[(t - 1) & q->idx_mask];
+ 
+-        while (ir != iw) {
+-            struct work_queue_task_s * task = &q->queue[ir];
++        work_queue_func_t func = task->func;
++        void *            data = task->data;
++        unsigned int      n    = task->n_threads;
+ 
+-            unsigned int n = task->n_threads;
+-            unsigned int i = me->id;
+-            if (i < n) {
+-                task->func(n, i, task->data);
++        // A worker that is not needed may fall behind until its slot is written again.
++        atomic_thread_fence(memory_order_acquire);
++        if (atomic_load_explicit(&q->n_tasks, memory_order_relaxed) - t >= q->idx_mask) {
++            continue;
++        }
+ 
+-                atomic_fetch_sub_explicit(&task->barrier, 1, memory_order_release);
+-            } else {
+-                while (atomic_load_explicit(&task->barrier, memory_order_relaxed) > 0) {
+-                    hex_pause();
+-                }
+-            }
++        if (me->id < n) {
++            func(n, me->id, data);
+ 
+-            ir = (ir + 1) & q->idx_mask;
++            atomic_fetch_sub_explicit(&task->barrier, 1, memory_order_release);
+         }
+     }
+ 
+@@ -101,23 +102,16 @@ bool work_queue_run_async(work_queue_t q, work_queue_func_t func, void * data, u
+         return false;
+     }
+ 
+-    unsigned int ir = atomic_load_explicit(&q->idx_read, memory_order_relaxed);
+-    unsigned int iw = q->idx_write;
++    unsigned int t = atomic_load_explicit(&q->n_tasks, memory_order_relaxed);
+ 
+-    if (((iw + 1) & q->idx_mask) == ir) {
+-        FARF(ERROR, "work-queue-push: queue is full\n");
+-        return false;
+-    }
+-
+-    struct work_queue_task_s * task = &q->queue[iw];
++    struct work_queue_task_s * task = &q->queue[t & q->idx_mask];
+     task->func      = func;
+     task->data      = data;
+     task->n_threads = n;
+     atomic_store_explicit(&task->barrier, n, memory_order_relaxed);
+ 
+-    q->idx_write = (iw + 1) & q->idx_mask;
+-
+     // publish job to workers (already awake and polling)
++    atomic_store_explicit(&q->n_tasks, t + 1, memory_order_release);
+     atomic_fetch_add_explicit(&q->seqn, 1, memory_order_release);
+ 
+     // main thread runs job #0
+@@ -131,8 +125,6 @@ bool work_queue_run_async(work_queue_t q, work_queue_func_t func, void * data, u
+ 
+     atomic_thread_fence(memory_order_acquire);
+ 
+-    atomic_store_explicit(&q->idx_read, (ir + 1) & q->idx_mask, memory_order_relaxed);
+-
+     return true;
+ }
+ 
+@@ -168,10 +160,9 @@ work_queue_t work_queue_init(void * ptr, uint32_t n_threads, uint32_t capacity,
+         q->context[i].queue = q;
+     }
+ 
+-    atomic_init(&q->idx_read, 0);
++    atomic_init(&q->n_tasks,  0);
+     atomic_init(&q->seqn,     0);
+     atomic_init(&q->active,   false);
+-    q->idx_write = 0;
+     q->idx_mask  = capacity - 1;
+     q->killed    = 0;
+     for (int i = 0; i < (int) capacity; i++) {

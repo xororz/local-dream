@@ -1,0 +1,330 @@
+diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
+index 863719d..f2ba1d3 100644
+--- a/src/core/ggml_runner.cpp
++++ b/src/core/ggml_runner.cpp
+@@ -32,6 +32,34 @@ size_t htp_compute_limit_bytes() {
+     return static_cast<size_t>(limit) * 1024 * 1024;
+ }
+ 
++// Name the work for GGML_HEXAGON_PROFILE=4, which prints the totals of the previous name when it
++// changes. The backend is idle here: every execute_segment() ends with a synchronize.
++void label_hexagon_profile(ggml_backend_t backend, const std::string& label) {
++    ggml_backend_dev_t device = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
++    const char* name          = device != nullptr ? ggml_backend_dev_name(device) : nullptr;
++    if (name == nullptr || std::strncmp(name, "HTP", 3) != 0) {
++        return;
++    }
++    using label_fn = void (*)(const char*);
++    auto set_label = reinterpret_cast<label_fn>(ggml_backend_reg_get_proc_address(
++        ggml_backend_dev_backend_reg(device), "ggml_backend_hexagon_profile_label"));
++    if (set_label != nullptr) {
++        set_label(label.c_str());
++    }
++}
++
++// Adds the time since the last mark to a phase of GGMLRunner::ComputeTiming.
++class PhaseTimer {
++    int64_t last_ = ggml_time_us();
++
++public:
++    void mark(int64_t& phase) {
++        const int64_t now = ggml_time_us();
++        phase += now - last_;
++        last_ = now;
++    }
++};
++
+ }  // namespace
+ 
+ void GGMLRunner::alloc_params_ctx() {
+@@ -618,6 +646,9 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
+     } runner_guard{*this, auto_runner_end};
+     graph_active_ = true;
+     bool success  = false;
++    timing_       = {};
++    label_hexagon_profile(runtime_backend, get_desc());
++    const int64_t compute_start = ggml_time_us();
+     struct GraphEndGuard {
+         GGMLRunner& runner;
+         const bool& success;
+@@ -647,8 +678,13 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
+                 params_tensor_set_.insert(parameter);
+         }
+     }
+-    auto output = execute_graph(graph, n_threads, no_return, read_outputs);
+-    success     = output.has_value();
++    timing_.build = ggml_time_us() - compute_start;
++    auto output   = execute_graph(graph, n_threads, no_return, read_outputs);
++    success       = output.has_value();
++    LOG_INFO("[timing] %s compute: %.1f ms = graph %.1f, plan %.1f, weights %.1f, workspace %.1f, inputs %.1f, execute %.1f, output %.1f",
++             get_desc().c_str(), (ggml_time_us() - compute_start) / 1000.0, timing_.build / 1000.0, timing_.plan / 1000.0,
++             timing_.weights / 1000.0, timing_.workspace / 1000.0, timing_.inputs / 1000.0, timing_.execute / 1000.0,
++             timing_.output / 1000.0);
+     if (success) {
+         cache_.graph_end(true);
+     }
+@@ -813,6 +849,7 @@ bool GGMLRunner::execute_segment(ggml_cgraph* graph, int n_threads) {
+ }
+ 
+ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n_threads, bool no_return, const std::function<bool()>& read_outputs) {
++    PhaseTimer timer;
+     if (!assign_graph_cut_layer_split_backends(graph)) {
+         return std::nullopt;
+     }
+@@ -897,10 +934,12 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+             }
+         } segment_cleanup{*this, weights, bindings, segment_context};
+ 
++        timer.mark(timing_.plan);
+         auto measurement = segmented ? measure(segment_graph, segment.compute_buffer_size) : full_measurement;
+         if (!workspace_.prepare(measurement)) {
+             return fail_segment("workspace preparation");
+         }
++        timer.mark(timing_.workspace);
+         const size_t cut_bytes       = last ? 0 : cut_cache_.estimate_output_bytes(graph, segment);
+         const size_t new_cache_bytes = add_bytes(cut_bytes, cache_.pending_bytes(segment_graph));
+         auto ensure_capacity         = [&]() {
+@@ -915,6 +954,7 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+         if (!weights.segment_start(index, ensure_capacity)) {
+             return fail_segment("weight preparation");
+         }
++        timer.mark(timing_.weights);
+         // Preparing weights can execute LoRA graphs and reclaim an idle workspace.
+         if (!workspace_.measurement_matches(segment_graph, measurement)) {
+             measurement = measure(segment_graph, segment.compute_buffer_size);
+@@ -954,7 +994,9 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+         if (!ensure_capacity()) {
+             return fail_segment("allocated capacity check");
+         }
++        timer.mark(timing_.workspace);
+         copy_data_to_backend_tensor(segment_graph, false);
++        timer.mark(timing_.inputs);
+         auto prefetch_requests = memory_requests(measurement.buffers, new_cache_bytes);
+         if (!prefetch_requests.empty()) {
+             weights.enqueue_next(index, prefetch_requests.front());
+@@ -966,6 +1008,7 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+             !cut_cache_.capture(graph, segment, get_desc().c_str())) {
+             return fail_segment("execution or output caching");
+         }
++        timer.mark(timing_.execute);
+         sync_runtime_residency();
+         if (last) {
+             if (read_outputs && !read_outputs()) {
+@@ -979,6 +1022,7 @@ std::optional<Tensor<float>> GGMLRunner::execute_graph(ggml_cgraph* graph, int n
+                 }
+             }
+         }
++        timer.mark(timing_.output);
+         // Final outputs and their callbacks may still be views of consumed cuts.
+         cut_cache_.prune(segment.future_cut_names);
+     }
+diff --git a/src/core/ggml_runner.h b/src/core/ggml_runner.h
+index 28c6cf4..9498b3e 100644
+--- a/src/core/ggml_runner.h
++++ b/src/core/ggml_runner.h
+@@ -138,6 +138,17 @@ protected:
+     sd::ComputeWorkspace workspace_;
+     ggml_context* compute_ctx = nullptr;
+     bool runner_started_      = false;
++    // Where one compute() spent its time, in microseconds (logged as "[timing]").
++    struct ComputeTiming {
++        int64_t build     = 0;
++        int64_t plan      = 0;
++        int64_t weights   = 0;
++        int64_t workspace = 0;
++        int64_t inputs    = 0;
++        int64_t execute   = 0;
++        int64_t output    = 0;
++    };
++    ComputeTiming timing_;
+     bool graph_active_        = false;
+ 
+     size_t max_graph_vram_bytes        = 0;
+diff --git a/src/core/util.cpp b/src/core/util.cpp
+index 1a6e37a..6dcf737 100644
+--- a/src/core/util.cpp
++++ b/src/core/util.cpp
+@@ -1043,3 +1043,11 @@ size_t sd_list_devices(char* buffer, size_t buffer_size) {
+     }
+     return devices.size();
+ }
++
++bool sd_fast_kernel_enabled(const char* name) {
++    const char* value = std::getenv(name);
++    if (value == nullptr || value[0] == '\0') {
++        value = std::getenv("LOCALDREAM_FAST_KERNELS");
++    }
++    return value == nullptr || value[0] == '\0' || std::string(value) != "0";
++}
+diff --git a/src/core/util.h b/src/core/util.h
+index 390d063..bd3d519 100644
+--- a/src/core/util.h
++++ b/src/core/util.h
+@@ -110,6 +110,10 @@ bool sd_should_preview_noisy();
+ sd_graph_eval_callback_t sd_get_backend_eval_callback();
+ void* sd_get_backend_eval_callback_data();
+ 
++// The host's FastKernel switches: LOCALDREAM_FAST_KERNELS=0 turns all of them off, the variable of a
++// single one (0 or 1) wins over it. Unset means on.
++bool sd_fast_kernel_enabled(const char* name);
++
+ // test if the backend is a specific one, e.g. "CUDA", "ROCm", "Vulkan" etc.
+ bool sd_backend_is(ggml_backend_t backend, const std::string& name);
+ 
+diff --git a/src/model/vae/wan_vae.hpp b/src/model/vae/wan_vae.hpp
+index b276292..be2c359 100644
+--- a/src/model/vae/wan_vae.hpp
++++ b/src/model/vae/wan_vae.hpp
+@@ -110,6 +110,16 @@ namespace WAN {
+         }
+     };
+ 
++    // Faster RMS_NORM_MUL_SILU kernel on the HTP (LOCALDREAM_FAST_VAE). Read once per process.
++    __STATIC_INLINE__ bool fast_rms_silu() {
++        static const bool enabled = [] {
++            const bool on = sd_fast_kernel_enabled("LOCALDREAM_FAST_VAE");
++            LOG_INFO("wan vae fast kernels: rms_silu=%d", on);
++            return on;
++        }();
++        return enabled;
++    }
++
+     class RMS_norm : public UnaryBlock {
+     protected:
+         int64_t dim;
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+index d2fa328..a3ee7e3 100644
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -2,8 +2,10 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cinttypes>
++#include <condition_variable>
+ #include <cstdarg>
+ #include <cstdlib>
++#include <cstring>
+ #include <fstream>
+ #include <functional>
+ #include <mutex>
+@@ -962,6 +964,14 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
+     return result;
+ }
+ 
++// Writing a tensor into a Hexagon buffer is a repack on the CPU that touches only that tensor, so
++// the loader threads may do it at the same time (LOCALDREAM_FAST_LOAD=0 goes back to one at a time).
++static bool can_set_tensors_in_parallel(const ggml_tensor* tensor) {
++    static const bool enabled = sd_fast_kernel_enabled("LOCALDREAM_FAST_LOAD");
++    ggml_backend_dev_t device = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
++    return enabled && device != nullptr && strncmp(ggml_backend_dev_name(device), "HTP", 3) == 0;
++}
++
+ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                                bool enable_mmap,
+                                const std::set<std::string>* target_tensor_names,
+@@ -1046,9 +1056,23 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+         std::atomic<bool> failed(false);
+         std::vector<std::thread> workers;
+         std::mutex backend_tensor_set_mutex;
++        std::mutex done_mutex;
++        std::condition_variable done_cv;
++        int workers_done = 0;
+ 
+         for (int i = 0; i < n_threads; ++i) {
+             workers.emplace_back([&, file_path, is_zip]() {
++                // Wakes the progress loop below, which otherwise sleeps up to 200 ms after the end.
++                struct DoneGuard {
++                    std::mutex& mutex;
++                    std::condition_variable& cv;
++                    int& count;
++                    ~DoneGuard() {
++                        std::lock_guard<std::mutex> lock(mutex);
++                        ++count;
++                        cv.notify_one();
++                    }
++                } done_guard{done_mutex, done_cv, workers_done};
+                 std::ifstream file;
+                 zip_t* zip = nullptr;
+                 if (is_zip) {
+@@ -1232,7 +1256,10 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                     if (dst_tensor->buffer != nullptr && !ggml_backend_buffer_is_host(dst_tensor->buffer)) {
+                         t0 = ggml_time_ms();
+ 
+-                        std::lock_guard<std::mutex> lock(backend_tensor_set_mutex);
++                        std::unique_lock<std::mutex> lock(backend_tensor_set_mutex, std::defer_lock);
++                        if (!can_set_tensors_in_parallel(dst_tensor)) {
++                            lock.lock();
++                        }
+                         ggml_backend_tensor_set(dst_tensor, convert_buf, 0, ggml_nbytes(dst_tensor));
+ 
+                         t1 = ggml_time_ms();
+@@ -1260,7 +1287,9 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                                       bytes_processed.load(),
+                                       elapsed_seconds);
+             }
+-            std::this_thread::sleep_for(std::chrono::milliseconds(total_tensors_to_process <= 4 ? 10 : 200));
++            std::unique_lock<std::mutex> lock(done_mutex);
++            done_cv.wait_for(lock, std::chrono::milliseconds(total_tensors_to_process <= 4 ? 10 : 200),
++                             [&] { return workers_done == n_threads; });
+         }
+ 
+         for (auto& w : workers) {
+diff --git a/src/model_manager.cpp b/src/model_manager.cpp
+index db2afe7..7a4c85d 100644
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -497,6 +497,8 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
+             ++stats.blocks;
+         }
+     }
++    LOG_INFO("[timing] params: %zu tensors, allocate and map %lld ms, read and repack %lld ms",
++             need_load.size(), (long long)(load_start_ms - alloc_start_ms), (long long)(ggml_time_ms() - load_start_ms));
+     for (const auto& entry : prepared) {
+         LOG_VERBOSE("model manager prepared params backend buffers (%6.2f MB, %zu tensors, %zu blocks, %s) on %s",
+                     entry.second.bytes / (1024.f * 1024.f),
+diff --git a/src/pipeline/diffusion_engine.cpp b/src/pipeline/diffusion_engine.cpp
+index 971a9de..70f8d5d 100644
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -2175,6 +2175,9 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+ 
+     int64_t last_progress_us     = ggml_time_us();
+     SamplePreviewContext preview = prepare_sample_preview_context();
++    const int64_t sample_start_us = last_progress_us;
++    int64_t first_forward_start_us = 0;
++    std::vector<int64_t> forward_us;
+ 
+     sd::Tensor<float> processed_init_latent       = denoiser->process_latent_in(init_latent);
+     const sd::Tensor<float>& sampling_init_latent = processed_init_latent.empty()
+@@ -2365,7 +2368,12 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+                 extension->before_diffusion(diffusion_params, step);
+             }
+ 
+-            auto output_opt = work_diffusion_model->compute(n_threads, diffusion_params);
++            const int64_t forward_start_us = ggml_time_us();
++            auto output_opt                = work_diffusion_model->compute(n_threads, diffusion_params);
++            if (forward_us.empty()) {
++                first_forward_start_us = forward_start_us;
++            }
++            forward_us.push_back(ggml_time_us() - forward_start_us);
+             if (output_opt.empty()) {
+                 LOG_ERROR("diffusion model compute failed");
+                 return sd::Tensor<float>();
+@@ -2487,6 +2495,17 @@ sd::Tensor<float> StableDiffusionGGML::sample(const std::shared_ptr<DiffusionMod
+ 
+     auto x0 = std::move(x0_opt);
+     sd_sample::log_sample_cache_summary(cache_runtime, steps);
++    if (!forward_us.empty()) {
++        int64_t rest_us = 0;
++        for (size_t i = 1; i < forward_us.size(); ++i) {
++            rest_us += forward_us[i];
++        }
++        const int64_t total_us = ggml_time_us() - sample_start_us;
++        LOG_INFO("[timing] sampling: %.2fs = start to 1st forward %.3fs, 1st forward %.3fs, %zu more forwards %.3fs (avg %.3fs), between forwards %.3fs",
++                 total_us / 1e6, (first_forward_start_us - sample_start_us) / 1e6, forward_us[0] / 1e6, forward_us.size() - 1, rest_us / 1e6,
++                 forward_us.size() > 1 ? rest_us / 1e6 / (forward_us.size() - 1) : 0.0,
++                 (total_us - (first_forward_start_us - sample_start_us) - forward_us[0] - rest_us) / 1e6);
++    }
+     if (inverse_noise_scaling) {
+         x0 = denoiser->inverse_noise_scaling(sigmas[sigmas.size() - 1], x0);
+     }

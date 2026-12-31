@@ -1,0 +1,436 @@
+diff --git a/src/ggml-hexagon/ggml-hexagon.cpp b/src/ggml-hexagon/ggml-hexagon.cpp
+index 194afec..f5ed319 100644
+--- a/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -1532,8 +1532,30 @@ static void convert_f16_weights_to_bf16(void * dst, const void * src, size_t siz
+     }
+ }
+ 
+-static int sum_s4_pair(uint8_t x) {
+-    return (x & 7) - (x & 8) + ((x >> 4) & 7) - (x >> 7) * 8;
++// 16-byte vectors through the compiler's generic vector support (NEON on Android).
++typedef uint8_t  convrot_u8x16 __attribute__((vector_size(16)));
++typedef uint32_t convrot_u32x4 __attribute__((vector_size(16)));
++
++static inline convrot_u8x16 convrot_load(const uint8_t * p) {
++    convrot_u8x16 v;
++    memcpy(&v, p, sizeof(v));
++    return v;
++}
++
++static inline void convrot_store(uint8_t * p, convrot_u32x4 v) {
++    memcpy(p, &v, sizeof(v));
++}
++
++// r[q] = { a[q], b[q], c[q], d[q] }
++static inline void convrot_transpose(convrot_u32x4 r[4]) {
++    const convrot_u32x4 ab0 = __builtin_shufflevector(r[0], r[1], 0, 4, 1, 5);
++    const convrot_u32x4 ab1 = __builtin_shufflevector(r[0], r[1], 2, 6, 3, 7);
++    const convrot_u32x4 cd0 = __builtin_shufflevector(r[2], r[3], 0, 4, 1, 5);
++    const convrot_u32x4 cd1 = __builtin_shufflevector(r[2], r[3], 2, 6, 3, 7);
++    r[0] = __builtin_shufflevector(ab0, cd0, 0, 1, 4, 5);
++    r[1] = __builtin_shufflevector(ab0, cd0, 2, 3, 6, 7);
++    r[2] = __builtin_shufflevector(ab1, cd1, 0, 1, 4, 5);
++    r[3] = __builtin_shufflevector(ab1, cd1, 2, 3, 6, 7);
+ }
+ 
+ static void repack_convrot_weight_w8(ggml_tensor * tensor, const void * data) {
+@@ -1571,27 +1593,39 @@ static void repack_convrot_weight(ggml_tensor * tensor, const void * data) {
+     const auto * src = (const uint8_t *) data;
+     auto * dst = (uint8_t *) tensor->data;
+     auto * correction = (int32_t *) (dst + ggml_nbytes(tensor));
+-    std::fill_n(correction, n, 0);
+ 
+     // Each HMX byte holds two columns 32 apart at the same K coordinate.
+     for (size_t col = 0; col < n; col += 64) {
+-        for (size_t tile = 0; tile < row_bytes; tile += 16) {
+-            for (size_t q = tile; q < tile + 16; q += 2) {
+-                for (size_t lane = col; lane < col + 32; ++lane) {
+-                    const uint8_t * lo = src + lane * row_bytes + q;
+-                    const uint8_t * hi = lo + 32 * row_bytes;
+-                    for (int j = 0; j < 2; ++j) {
+-                        *dst++ = (lo[j] & 0x0f) | (hi[j] << 4);
+-                        *dst++ = (lo[j] >> 4) | (hi[j] & 0xf0);
+-                    }
+-                    correction[lane] += sum_s4_pair(lo[0]) + sum_s4_pair(lo[1]);
+-                    correction[lane + 32] += sum_s4_pair(hi[0]) + sum_s4_pair(hi[1]);
++        for (size_t tile = 0; tile < row_bytes; tile += 16, dst += 1024) {
++            for (size_t lane = 0; lane < 32; lane += 4) {
++                convrot_u32x4 q0[4], q1[4];  // K pairs 0..3 and 4..7 of four lanes
++                for (size_t i = 0; i < 4; ++i) {
++                    const uint8_t * row = src + (col + lane + i) * row_bytes + tile;
++                    const convrot_u8x16 lo = convrot_load(row);
++                    const convrot_u8x16 hi = convrot_load(row + 32 * row_bytes);
++                    const convrot_u8x16 even = (lo & 0x0f) | (hi << 4);
++                    const convrot_u8x16 odd  = (lo >> 4) | (hi & 0xf0);
++                    q0[i] = (convrot_u32x4) __builtin_shufflevector(even, odd,
++                        0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
++                    q1[i] = (convrot_u32x4) __builtin_shufflevector(even, odd,
++                        8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
++                }
++                convrot_transpose(q0);
++                convrot_transpose(q1);
++                for (size_t q = 0; q < 4; ++q) {
++                    convrot_store(dst + q * 128 + lane * 4, q0[q]);
++                    convrot_store(dst + (q + 4) * 128 + lane * 4, q1[q]);
+                 }
+             }
+         }
+     }
+     for (size_t col = 0; col < n; ++col) {
+-        correction[col] *= -128;
++        const uint8_t * row = src + col * row_bytes;
++        int32_t sum = 0;
++        for (size_t i = 0; i < row_bytes; ++i) {
++            sum += (int8_t) (uint8_t) (row[i] << 4) / 16 + ((int8_t) row[i] >> 4);
++        }
++        correction[col] = sum * -128;
+     }
+ }
+ 
+diff --git a/src/ggml-hexagon/htp/groupnorm-ops.c b/src/ggml-hexagon/htp/groupnorm-ops.c
+index 369b606..3708d0a 100644
+--- a/src/ggml-hexagon/htp/groupnorm-ops.c
++++ b/src/ggml-hexagon/htp/groupnorm-ops.c
+@@ -154,6 +154,311 @@ static uint32_t rms_dma_rows(struct rms_dma * d, void * dst, const void * src, s
+     return d->pushed;
+ }
+ 
++// Faster RMS_NORM_MUL_SILU (op_params[2] != 0).
++//
++// Every worker owns a range of positions and runs its own load / compute / store pipeline on its own
++// DMA queue, instead of all workers sharing chunks that one queue feeds. Input and output rows move
++// while the worker computes. SiLU is evaluated on 64 positions at a time: the normalized value goes
++// to Q11, sigmoid(|y|) is a cubic per unit interval looked up with vlut16 (max error 6.5e-5), and
++// the final product is f32. The table is one vector: c0 (Q15), c1, c2, c3 (Q16) for 16 intervals.
++static const int16_t rms_sigmoid_lut[64] __attribute__((aligned(128))) = {
++    16383, -265, 23954, -3286, 28862, -2613, 31214, -1278, 32179, -523, 32549, -200, 32687, -75, 32738, -28, 32757, -10, 32764, -4, 32767, -1, 32767, -1, 32767, 0, 32767, 0, 32767, 0, 32767, 0,
++    16441, -1034, 12944, 155, 6878, 439, 2948, 259, 1151, 112, 433, 44, 161, 16, 59, 6, 22, 2, 8, 1, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++};
++
++#define RMS_SLOTS 3u
++
++struct rms_fast_state {
++    struct htp_context * ctx;
++    const float * src;
++    const float * weight;
++    float * dst;
++    uint32_t spatial;
++    uint32_t channels;
++    uint32_t chunk;         // positions per tile, a multiple of 64
++    size_t   vtcm_stride;   // VTCM bytes per worker
++    float    epsilon;
++    atomic_uint failed;
++};
++
++struct rms_stream {
++    dma_queue *   q;
++    const float * src;       // this worker's first position
++    float *       dst;
++    float *       tile[RMS_SLOTS];
++    uint32_t      spatial;
++    uint32_t      channels;
++    uint32_t      chunk;
++    uint32_t      count;     // positions of this worker
++    uint32_t      n_chunks;
++    uint32_t      rows;      // descriptors per tile: one per row below v75, else one 2d descriptor
++    uint32_t      pushed;
++    uint32_t      popped;
++    // Transfer order: load 0, load 1, then store k and load k + 2 for every k.
++    uint32_t      group;
++    uint32_t      row;
++    uint32_t      group_end;                // groups that may be queued already
++    uint32_t      load_end[RMS_SLOTS];      // tickets
++    uint32_t      store_begin[RMS_SLOTS];
++    bool          failed;
++};
++
++static inline bool rms_stream_reap(struct rms_stream * s) {
++    dma_ring * r = s->q->ring;
++    bool any = false;
++    while (s->popped != s->pushed) {
++        volatile dma_descriptor_2d * desc = &r->desc[r->pop_idx];
++        if (!desc->done) {
++            dmpoll();
++            break;
++        }
++        dma_queue_pop(s->q);
++        s->popped++;
++        any = true;
++    }
++    return any;
++}
++
++// Queue as many transfers as fit without waiting. Returns false once nothing is left to queue.
++static bool rms_stream_pump(struct rms_stream * s) {
++    while (s->group != s->group_end) {
++        const uint32_t g = s->group;
++        const bool store = g >= 2u && (g & 1u) == 0;
++        const uint32_t k = g < 2u ? g : (store ? g / 2u - 1u : g / 2u + 1u);
++        if (k >= s->n_chunks) {
++            s->group++;
++            continue;
++        }
++        const uint32_t slot = k % RMS_SLOTS;
++        const uint32_t c = s->row;
++
++        // The slot of load k held the result of tile k - 3; that row must have left first.
++        const bool blocked = !store && k >= RMS_SLOTS &&
++                             (int32_t) (s->popped - (s->store_begin[slot] + c)) <= 0;
++        if (blocked || dma_queue_depth(s->q) + 1u >= dma_queue_capacity(s->q)) {
++            if (rms_stream_reap(s)) {
++                continue;
++            }
++            return true;
++        }
++
++        const size_t row_bytes = (size_t) hex_smin(s->chunk, s->count - k * s->chunk) * sizeof(float);
++        float * ddr  = (store ? s->dst : (float *) s->src) + (size_t) c * s->spatial + (size_t) k * s->chunk;
++        float * vtcm = s->tile[slot] + (size_t) c * s->chunk;
++        const dma_ptr ptr = store ? dma_make_ptr(ddr, vtcm) : dma_make_ptr(vtcm, ddr);
++#if __HVX_ARCH__ < 75
++        const bool ok = dma_queue_push_single_1d(s->q, ptr, row_bytes);
++#else
++        const size_t ddr_stride = (size_t) s->spatial * sizeof(float);
++        const size_t vtcm_stride = (size_t) s->chunk * sizeof(float);
++        const bool ok = dma_queue_push(s->q, ptr, store ? ddr_stride : vtcm_stride,
++                                       store ? vtcm_stride : ddr_stride, row_bytes, s->channels);
++#endif
++        if (!ok) {
++            s->failed = true;
++            return false;
++        }
++        if (c == 0 && store) {
++            s->store_begin[slot] = s->pushed;
++        }
++        s->pushed++;
++        if (++s->row == s->rows) {
++            s->row = 0;
++            s->group++;
++            if (!store) {
++                s->load_end[slot] = s->pushed;
++            }
++        }
++    }
++    return false;
++}
++
++static inline void rms_stream_wait_one(struct rms_stream * s) {
++    if (s->popped != s->pushed) {
++        dma_queue_pop(s->q);
++        s->popped++;
++    }
++}
++
++// Transfer group that loads tile k.
++static inline uint32_t rms_load_group(uint32_t k) {
++    return k < 2u ? k : 2u * k - 1u;
++}
++
++static void rms_stream_wait_load(struct rms_stream * s, uint32_t k) {
++    while (s->group <= rms_load_group(k) && rms_stream_pump(s)) {
++        if (s->group <= rms_load_group(k)) {
++            rms_stream_wait_one(s);
++        }
++    }
++    while (!s->failed && (int32_t) (s->load_end[k % RMS_SLOTS] - s->popped) > 0) {
++        rms_stream_wait_one(s);
++    }
++}
++
++static inline HVX_Vector rms_sigmoid_q15(HVX_Vector q11, HVX_Vector lut) {
++    const HVX_Vector a   = Q6_Vh_vabs_Vh_sat(q11);
++    const HVX_Vector idx = Q6_Vuh_vlsr_VuhR(a, 11);
++    const HVX_Vector t   = Q6_Vuh_vlsr_VuhR(Q6_Vh_vasl_VhR(a, 5), 1);
++    const HVX_Vector c0  = Q6_V_lo_W(Q6_Wh_vlut16_VbVhR_nomatch(idx, lut, 0));
++    const HVX_Vector c1  = Q6_V_lo_W(Q6_Wh_vlut16_VbVhR_nomatch(idx, lut, 1));
++    const HVX_Vector c2  = Q6_V_lo_W(Q6_Wh_vlut16_VbVhR_nomatch(idx, lut, 2));
++    const HVX_Vector c3  = Q6_V_lo_W(Q6_Wh_vlut16_VbVhR_nomatch(idx, lut, 3));
++
++    HVX_Vector p = Q6_Vh_vadd_VhVh(c2, Q6_Vh_vmpy_VhVh_s1_rnd_sat(t, c3));
++    p = Q6_Vh_vadd_VhVh(c1, Q6_Vh_vmpy_VhVh_s1_rnd_sat(t, p));
++    p = Q6_Vh_vmpy_VhVh_s1_rnd_sat(t, p);
++    const HVX_Vector pos = Q6_Vh_vadd_VhVh_sat(c0, Q6_Vh_vasr_VhR(p, 1));
++    // sigmoid(-a) = 1 - sigmoid(a); taking 32767 for 1 makes it exactly 0 for large a.
++    const HVX_Vector neg = Q6_Vh_vsub_VhVh(Q6_Vh_vsplat_R(32767), pos);
++    return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(Q6_V_vzero(), q11), neg, pos);
++}
++
++static void rms_fast_tile(struct rms_stream * s, const float * weight, float epsilon,
++                          float * restrict tile, HVX_Vector * restrict stats, uint32_t count) {
++    const uint32_t nvec = hex_round_up(count, 64u) / 32u;
++    const uint32_t channels = s->channels;
++    const size_t stride = s->chunk / 32u;
++    const HVX_Vector inv_channels = hvx_vec_splat_f32(1.0f / (float) channels);
++    const HVX_Vector eps = hvx_vec_splat_f32(epsilon);
++
++    // Sum of squares over the channels.
++    for (uint32_t b = 0; b < nvec; b += 8u) {
++        const uint32_t n = hex_smin(8u, nvec - b);
++        const HVX_Vector * x = (const HVX_Vector *) tile + b;
++        if (n == 8u) {
++            HVX_Vector s0 = Q6_V_vzero(), s1 = s0, s2 = s0, s3 = s0, s4 = s0, s5 = s0, s6 = s0, s7 = s0;
++#if __HVX_ARCH__ < 79
++#define RMS_ACC(S, X) S = Q6_Vqf32_vadd_Vqf32Vqf32(S, Q6_Vqf32_vmpy_VsfVsf(X, X))
++#define RMS_SUM(S)    Q6_Vsf_equals_Vqf32(S)
++#else
++#define RMS_ACC(S, X) S = Q6_Vsf_vadd_VsfVsf(S, Q6_Vsf_vmpy_VsfVsf(X, X))
++#define RMS_SUM(S)    (S)
++#endif
++            for (uint32_t c = 0; c < channels; ++c, x += stride) {
++                RMS_ACC(s0, x[0]); RMS_ACC(s1, x[1]); RMS_ACC(s2, x[2]); RMS_ACC(s3, x[3]);
++                RMS_ACC(s4, x[4]); RMS_ACC(s5, x[5]); RMS_ACC(s6, x[6]); RMS_ACC(s7, x[7]);
++            }
++            stats[b + 0] = RMS_SUM(s0); stats[b + 1] = RMS_SUM(s1);
++            stats[b + 2] = RMS_SUM(s2); stats[b + 3] = RMS_SUM(s3);
++            stats[b + 4] = RMS_SUM(s4); stats[b + 5] = RMS_SUM(s5);
++            stats[b + 6] = RMS_SUM(s6); stats[b + 7] = RMS_SUM(s7);
++        } else {
++            for (uint32_t i = 0; i < n; ++i) {
++                HVX_Vector s0 = Q6_V_vzero();
++                const HVX_Vector * xi = x + i;
++                for (uint32_t c = 0; c < channels; ++c, xi += stride) {
++                    RMS_ACC(s0, xi[0]);
++                }
++                stats[b + i] = RMS_SUM(s0);
++            }
++        }
++#undef RMS_ACC
++#undef RMS_SUM
++        rms_stream_pump(s);
++    }
++    for (uint32_t b = 0; b < nvec; ++b) {
++        stats[b] = hvx_vec_rsqrt_f32(hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(stats[b], inv_channels), eps));
++    }
++
++    // y * 2^-15, so that the Q15 sigmoid needs no rescaling. Adding 1.5 * 2^-3 leaves y in Q11 in the
++    // low mantissa bits.
++    const HVX_Vector magic = hvx_vec_splat_f32(0.1875f);
++    const HVX_Vector lut = *(const HVX_Vector *) rms_sigmoid_lut;
++    for (uint32_t c = 0; c < channels; ++c) {
++        const HVX_Vector scale = hvx_vec_splat_f32(weight[c] * (1.0f / 32768.0f));
++        HVX_Vector * restrict x = (HVX_Vector *) (tile + (size_t) c * s->chunk);
++        for (uint32_t b = 0; b < nvec; b += 2u) {
++            const HVX_Vector y0 = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(x[b + 0], stats[b + 0]), scale);
++            const HVX_Vector y1 = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(x[b + 1], stats[b + 1]), scale);
++            const HVX_Vector i0 = Q6_Vw_vsub_VwVw_sat(hvx_vec_add_f32_f32(y0, magic), magic);
++            const HVX_Vector i1 = Q6_Vw_vsub_VwVw_sat(hvx_vec_add_f32_f32(y1, magic), magic);
++            const HVX_Vector sig = rms_sigmoid_q15(Q6_Vh_vpack_VwVw_sat(i1, i0), lut);
++            const HVX_VectorPair w = Q6_Ww_vunpack_Vh(sig);
++            x[b + 0] = hvx_vec_mul_f32_f32(y0, Q6_Vsf_equals_Vw(Q6_V_lo_W(w)));
++            x[b + 1] = hvx_vec_mul_f32_f32(y1, Q6_Vsf_equals_Vw(Q6_V_hi_W(w)));
++        }
++        rms_stream_pump(s);
++    }
++}
++
++static void rms_fast_worker(unsigned int nth, unsigned int ith, void * data) {
++    struct rms_fast_state * st = (struct rms_fast_state *) data;
++    const uint32_t blocks = (st->spatial + 63u) / 64u;
++    const uint32_t first = hex_smin(st->spatial, (uint32_t) ((uint64_t) blocks * ith / nth) * 64u);
++    const uint32_t last  = hex_smin(st->spatial, (uint32_t) ((uint64_t) blocks * (ith + 1u) / nth) * 64u);
++    if (first == last) {
++        return;
++    }
++
++    const size_t tile_elems = (size_t) st->channels * st->chunk;
++    float * vtcm = (float *) ((uint8_t *) st->ctx->vtcm_base + ith * st->vtcm_stride);
++    struct rms_stream s = {
++        .q = st->ctx->dma[ith],
++        .src = st->src + first,
++        .dst = st->dst + first,
++        .tile = { vtcm, vtcm + tile_elems, vtcm + 2u * tile_elems },
++        .spatial = st->spatial,
++        .channels = st->channels,
++        .chunk = st->chunk,
++        .count = last - first,
++        .n_chunks = (last - first + st->chunk - 1u) / st->chunk,
++#if __HVX_ARCH__ < 75
++        .rows = st->channels,
++#else
++        .rows = 1,
++#endif
++        .group_end = 2,
++    };
++    HVX_Vector * stats = (HVX_Vector *) (vtcm + 3u * tile_elems);
++
++    for (uint32_t k = 0; k < s.n_chunks && !s.failed; ++k) {
++        rms_stream_wait_load(&s, k);
++        rms_fast_tile(&s, st->weight, st->epsilon, s.tile[k % RMS_SLOTS], stats,
++                      hex_smin(st->chunk, s.count - k * st->chunk));
++        asm volatile("syncht" ::: "memory");
++        s.group_end += 2u;  // store k, load k + 2
++        rms_stream_pump(&s);
++    }
++    while (rms_stream_pump(&s)) {
++        rms_stream_wait_one(&s);
++    }
++    while (s.popped != s.pushed) {
++        rms_stream_wait_one(&s);
++    }
++    if (s.failed) {
++        atomic_store(&st->failed, 1u);
++    }
++}
++
++// Returns false if the VTCM share of a worker is too small; the caller then uses the old path.
++static bool op_rms_norm_mul_silu_fast(struct htp_ops_context * octx, float epsilon, int * status) {
++    const struct htp_tensor * src = octx->src[0];
++    const uint32_t channels = src->ne[3];
++    const uint32_t n_threads = octx->n_threads;
++    const size_t vtcm_stride = (octx->ctx->vtcm_size / n_threads) & ~(size_t) 127u;
++    const uint32_t chunk = (uint32_t) (vtcm_stride / ((RMS_SLOTS * (size_t) channels + 1u) * sizeof(float))) & ~63u;
++    if (chunk == 0) {
++        return false;
++    }
++    struct rms_fast_state st = {
++        .ctx = octx->ctx,
++        .src = (const float *) src->data,
++        .weight = (const float *) octx->src[1]->data,
++        .dst = (float *) octx->dst->data,
++        .spatial = src->ne[0] * src->ne[1] * src->ne[2],
++        .channels = channels,
++        .chunk = chunk,
++        .vtcm_stride = vtcm_stride,
++        .epsilon = epsilon,
++    };
++    atomic_init(&st.failed, 0u);
++    work_queue_run(octx->ctx->worker_pool, rms_fast_worker, &st, n_threads);
++    asm volatile("syncht" ::: "memory");
++    *status = atomic_load(&st.failed) ? HTP_STATUS_INTERNAL_ERR : HTP_STATUS_OK;
++    return true;
++}
++
+ int op_rms_norm_mul_silu(struct htp_ops_context * octx) {
+     const struct htp_tensor * src = octx->src[0];
+     const struct htp_tensor * weight = octx->src[1];
+@@ -174,6 +479,11 @@ int op_rms_norm_mul_silu(struct htp_ops_context * octx) {
+         return HTP_STATUS_OK;
+     }
+ 
++    int status = HTP_STATUS_OK;
++    if (octx->op_params[2] && op_rms_norm_mul_silu_fast(octx, epsilon, &status)) {
++        return status;
++    }
++
+     const uint32_t full_spatial = src->ne[0] * src->ne[1] * src->ne[2];
+     const uint32_t channels = src->ne[3];
+     const bool half = dst->type == HTP_TYPE_F16;
+diff --git a/src/ggml.c b/src/ggml.c
+index bc39962..57ca6d5 100644
+--- a/src/ggml.c
++++ b/src/ggml.c
+@@ -3448,6 +3448,13 @@ struct ggml_tensor * ggml_rms_norm_mul_silu_ext(
+     return result;
+ }
+ 
++void ggml_rms_norm_mul_silu_set_fast(
++        struct ggml_tensor * a,
++        bool                 fast) {
++    GGML_ASSERT(a->op == GGML_OP_RMS_NORM_MUL_SILU);
++    ggml_set_op_params_i32(a, 2, fast ? 1 : 0);
++}
++
+ static bool ggml_can_repeat_token_param(
+         const struct ggml_tensor * param,
+         const struct ggml_tensor * x) {
